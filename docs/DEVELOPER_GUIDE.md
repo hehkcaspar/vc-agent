@@ -9,7 +9,7 @@ For documentation map, see `README.md`.
 ### Prerequisites
 
 - **Python 3.13** (recommended; 3.11+ generally ok — see root `README.md` for pin notes)
-- Node.js 18+
+- Node.js 20.19+ on the 20.x line, or Node.js 22.12+
 - Windows 11 (or any OS with PowerShell support)
 
 ### 1. Clone and Setup
@@ -29,7 +29,7 @@ pip install -r backend/requirements.txt
 
 # Install frontend dependencies
 cd frontend
-npm install
+npm ci
 cd ..
 ```
 
@@ -49,25 +49,11 @@ $env:DATA_ROOT = "D:\\vc-data\\entities"
 $env:DATABASE_URL = "sqlite+aiosqlite:///D:/vc-data/vc_portfolio.db"
 ```
 
-A commented template listing all backend variables is in [`backend/.env_sample`](backend/.env_sample); copy it to `backend/.env` and adjust.
+A commented template listing all backend variables is in [`backend/.env_sample`](../backend/.env_sample); copy it to `backend/.env` and adjust.
 
-**Portfolio chat (Gemini):** set an API key (either name is accepted by the backend client):
+**Azure OpenAI.** Configure `AZURE_OPENAI_ENDPOINT` plus the reasoning and fast deployment names from the example file. Use the ignored dotenv file for key authentication or leave `AZURE_OPENAI_API_KEY` empty to use Entra. Audio uses its own endpoint and Entra credential. Both normal chat modes return a job. `agent_mode` selects Chat (`one_shot`) or workspace Agent (`react`).
 
-```powershell
-$env:GEMINI_API_KEY = "your-key"
-# or
-$env:GOOGLE_API_KEY = "your-key"
-```
-
-Optional: `GEMINI_MODEL` (default `gemini-3.1-pro-preview`), `GEMINI_METADATA_EXTRACTION_MODEL` (default `gemini-3.1-flash-lite-preview`, used for structured JSON extraction presets such as `extract_info` + `legal_review`, and for **per-row metadata pre-process** / file-lookup enrichment), `CHAT_ENABLE_GOOGLE_SEARCH` (default true), `CHAT_MAX_ATTACHMENT_BYTES`, `CHAT_MAX_HISTORY_MESSAGES`.
-
-**Deep Agent harness (optional):** `CHAT_USE_DEEP_AGENT` (server default when the client omits `use_deep_agent`), `CHAT_DEFAULT_MODEL_PROFILE`, per-message `model_profile_id` / **`use_deep_agent`** body field, `CHAT_AGENT_RECURSION_LIMIT`, Moonshot / Kimi Code keys and URLs (`MOONSHOT_*`, `KIMI_CODE_*`, see `config.py`).
-
-**Workspace policy:** `WORKSPACE_MAX_FILE_BYTES` (default 1 GB per file — bytes go direct to object storage via signed URLs on prod, so the cap is a sanity guard, not an infra constraint), `WORKSPACE_MAX_ZIP_BYTES` (default 1 GB), `WORKSPACE_VERSION_RETENTION_DAYS` (default 30 days).
-
-**Storage adapter:** `GCS_BUCKET` env var toggles between `LocalFilesystemAdapter` (default, local dev — falls back to legacy `POST /workspace/file`) and `GcsSignedUrlAdapter` (prod — issues v4 signed PUT URLs via IAM SignBlob). `GCS_OBJECT_PREFIX` (default `"entities/"`) aligns with the FUSE mount layout on Cloud Run. Frontend upload flow is in `frontend/src/services/upload.ts`; the two endpoints are `POST /workspace/upload-init` + `POST /workspace/upload-commit`. See `docs/ARCHITECTURE.md` and `docs/API_REFERENCE.md` for details.
-
-**Optional real-LLM E2E:** set `RUN_E2E_LLM=1` and a valid Gemini key, then from `backend` run `pytest tests/test_chat_e2e_llm.py` (isolated temp DB + `DATA_ROOT`; does not touch `data/vc_portfolio.db`). Documented in `tests/test_chat_e2e_llm.py` module docstring; marker `e2e_llm` registered in `backend/pytest.ini`.
+**Workspace storage.** Local development uses a local directory. Azure mounts Azure Files with the same filesystem layout; PostgreSQL uses distinct portfolio and academic databases. The browser sends large files and ZIP archives in chunks, with default file and ZIP limits of 1 GiB. See the [API reference](API_REFERENCE.md#chunked-uploads) and [Azure deployment guide](DEPLOYMENT_AZURE.md).
 
 **Tracing (LangSmith):** see `docs/TRACING.md` for the canonical setup, scope, env vars, and verification flow.
 
@@ -117,7 +103,7 @@ vc-agent/
 │   │   ├── routers/
 │   │   │   ├── entities.py          # Entity CRUD (workspace scaffold on create)
 │   │   │   ├── workspace.py         # Workspace tree: upload (file/folder/zip), browse, move, rename, versions, trash, ops, metadata-preprocess, Process Inbox
-│   │   │   ├── chat.py              # Gemini chat sessions, messages, presets (includes legal_review post-processing)
+│   │   │   ├── chat.py              # Azure Responses chat and Agent jobs, presets (includes legal_review post-processing)
 │   │   │   ├── ingest.py            # Ingestion endpoint
 │   │   │   ├── parkinglot.py        # Parking lot management
 │   │   │   └── settings.py          # Portfolio settings — funds CRUD, legal templates catalog, legal-review checklist GET/PUT
@@ -133,22 +119,22 @@ vc-agent/
 │   │       ├── materializer.py        # Workspace materializer (ingest → Inbox/)
 │   │       ├── office_extractors.py    # OOXML (docx/pptx/xlsx) + legacy (doc/ppt/xls via LibreOffice) text extraction
 │   │       ├── document_text.py       # PDF text extraction (pypdf) + compression (ghostscript)
-│   │       ├── direct_llm.py          # Stateful Gemini Interactions API + Kimi dispatch (replaces gemini_runner)
-│   │       ├── gemini_context.py      # One-shot context (Gemini native binary / Kimi text) + agent pointer list
+│   │       ├── responses_chat.py      # Azure Responses chat and session chaining
+│   │       ├── chat_context.py        # One-shot attachments and agent pointer list
 │   │       ├── preset_registry.py     # Chat presets (red_team, extract_info, legal_review) + renderers with incremental/GP-identity injection
 │   │       ├── prompt_assembly.py     # System prompts (portfolio + deep agent) + GP-identity block from funds.json
 │   │       ├── metadata_extraction.py # Tier 1-3 entity metadata + legal_reviews: validate/merge helpers used by extract_info + legal_review sync paths
 │   │       ├── funds_config.py        # data/config/funds.json loader/writer (fund registry — seeds the GP-identity prompt block)
 │   │       ├── legal_templates_config.py  # data/config/legal_templates.json loader/writer + read_template_text — Tier R1 catalog
 │   │       ├── legal_review_checklist_config.py  # data/config/legal_review_checklist.json loader/writer — Tier R2 rubric
-│   │       ├── file_lookup_normalize.py  # Normalize Gemini file-lookup JSON (pre-process)
-│   │       ├── metadata_preprocess_jobs.py # In-memory single-file async jobs; merge native + gemini + description into metadata_json
+│   │       ├── file_lookup_normalize.py  # Normalize model file-lookup JSON (pre-process)
+│   │       ├── metadata_preprocess_jobs.py # In-memory single-file async jobs; merge native data, extraction and description into metadata_json
 │   │       ├── inbox_processing_jobs.py    # Process Inbox: Path A (per-file extract + synoptic grouping) + Path B (folder routing); in-memory job registry
 │   │       ├── native_file_metadata.py    # Programmatic hints (mime, size, etc.)
 │   │       ├── json_loose.py          # Tolerant JSON decode for model output
-│   │       ├── model_profiles.py      # Gemini / Kimi ChatModel wiring for harness
+│   │       ├── llm.py                 # Azure OpenAI clients, model tiers and response checking
 │   │       ├── agent_harness.py        # ReAct agent harness (langchain.agents.create_agent + middleware); wires workspace + legal_template tools
-│   │       └── deep_agent_compat.py   # Legacy Deep Agent compat (removable)
+│   │       └── audio_transcription.py # Managed-identity Azure audio transcription
 │   ├── scripts/
 │   │   └── build_legal_templates.py # Regenerates extracted .txt alongside each source file under legal_templates/
 │   ├── requirements.txt
@@ -307,7 +293,7 @@ Inactive segments sit on the tertiary track; the active segment uses elevated ba
 On **Entity detail**, the layout is a two-column **notebook**: Workspace Tree | Chat.
 
 - The **Workspace Tree** replaces the old flat Resources and Artifacts columns with a unified hierarchical file browser. Users can expand folders, upload files to any folder (default Inbox), create deliverables, move/rename/copy nodes, and view version history.
-- **Presets** (`EntityConversation`): labeled **Run preset** — **one-shot** actions (dashed pills); they call `POST .../chat/presets/{id}/run` and create workspace files via the **legacy** Gemini pipeline (`preset_registry.py`).
+- **Presets** (`EntityConversation`): labeled **Run preset** — **one-shot** actions (dashed pills); they call `POST .../chat/presets/{id}/run` and create workspace files through the Azure preset pipeline (`preset_registry.py`).
 - **Chat / Agent toggle**: segmented toggle (persistent in `localStorage`). **Agent** → `agent_mode: "react"` → **`202`** + poll `GET .../jobs/{job_id}`; status text appears in the composer. **Chat** → `agent_mode: "one_shot"` → **`200`** synchronous reply. See `API_REFERENCE.md`.
 - **Context:** workspace node selections send `node_ids` (optional; Agent tools can still list/read entity files via workspace tools). Chat mode enforces a 10-file selection limit (frontend blocks over-selection, trims on mode switch). Agent mode uses 13 workspace tools (`workspace_tools.py`) to browse, read, create, move, and annotate files on demand.
 - **Workspace refresh:** when an Agent job finishes successfully, `EntityConversation` calls **`onWorkspaceChanged`** so SWR refetches the workspace tree (new files appear without reloading the page). Preset runs invoke the same callback.
@@ -424,33 +410,21 @@ On desktop, the app shell is viewport-height-bounded and `main` scrolls only whe
 
 ### Automated (backend)
 
-From `backend/` (venv activated or use `..\venv\Scripts\python.exe -m pytest`):
-
-```powershell
-# Default suite: mocked Gemini where applicable (e.g. test_chat_api.py)
-..\venv\Scripts\python.exe -m pytest tests/ -v --tb=short
-```
-
-**Metadata pipeline** (mocked Gemini where needed): `tests/test_metadata_preprocess.py`, `tests/test_json_loose.py`, `tests/test_native_file_metadata.py`, `tests/test_entity_metadata.py`. The metadata tests use workspace APIs for file operations.
-
-**Real LLM end-to-end** (optional, costs quota): `tests/test_chat_e2e_llm.py` — set `RUN_E2E_LLM=1`, ensure `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) is set (`backend/.env` loaded by the test module). Uses a **temporary** SQLite file and temp `DATA_ROOT` only.
-
-```powershell
-$env:RUN_E2E_LLM = "1"
-cd backend
-..\venv\Scripts\python.exe -m pytest tests/test_chat_e2e_llm.py -v -s --tb=short
-```
-
-**Academic Tracking v2 e2e** (real Gemini + Semantic Scholar API):
+From `backend/` with the virtual environment active:
 
 ```bash
-cd backend
-pytest tests/test_academic_e2e.py -v      # 16 tests: CRUD, eval, papers, reports, chat, ranking, digests, uploads, custom dims
-pytest tests/test_academic_feifei.py -v   # focused test for Fei-Fei Li (hard case)
-pytest tests/test_academic_randomized.py -v  # randomized scholar tests
+python -m pytest -m 'not e2e_llm'
 ```
 
-These tests start a standalone server on port 8877/8878 (no portfolio dependencies needed), create scholars, run evaluations, and verify the full agent pipeline.
+For real Azure OpenAI tests, set `VC_AGENT_AZURE_TEST_ENV_FILE` to the absolute path of the local, ignored `backend/.env` and run:
+
+```bash
+python -m pytest -m e2e_llm tests/test_azure_agent_e2e.py
+```
+
+The live suite uses synthetic documents and temporary databases. Set `VC_AGENT_AZURE_TEST_AUDIO_FILE` to a synthetic WAV fixture and `VC_AGENT_AZURE_TEST_AUDIO_ENDPOINT` to the transcription resource to include the Entra audio case. See the test module for its fixture expectations.
+
+The standalone academic scenarios in `tests/test_academic_e2e.py`, `tests/test_academic_feifei.py`, and `tests/test_academic_randomized.py` are separate from the default pytest suite. Run them against an isolated environment because they create and evaluate test scholars.
 
 ### Manual Testing Checklist
 
@@ -503,7 +477,7 @@ These tests start a standalone server on port 8877/8878 (no portfolio dependenci
 - [ ] Send with **Agent off**: `200` and immediate assistant reply
 - [ ] Send with **Agent on** (if server supports harness): `202`, progress in composer, final message after poll
 - [ ] **Agent on** + ask to save a note / memo: new file appears in the workspace tree when the job finishes (no manual full refresh)
-- [ ] Optional: override server default using Agent toggle vs `CHAT_USE_DEEP_AGENT`
+- [ ] Optional: override server default using the Agent toggle with `CHAT_DEFAULT_AGENT_MODE`
 - [ ] Optional workspace node context; Agent without selection still reaches corpus via workspace tools
 - [ ] Run a **preset** (one-shot) and see new file in workspace tree
 - [ ] JSON file: Form / Raw JSON save
@@ -626,7 +600,7 @@ curl -X POST http://localhost:8000/entities/{id}/workspace/trash/{node_id}/resto
 - [ ] Mark signal feed items as read (individual + bulk)
 - [ ] Ranking view: toggle from list view, weight preset selector, sortable columns
 - [ ] Comparative evaluation: select 2 scholars in ranking, run comparison
-- [ ] Generate digest: weekly summary via Gemini
+- [ ] Generate digest: weekly summary via Azure OpenAI
 - [ ] Evaluation dimensions modal: add / edit / delete dimensions (defaults and custom treated uniformly — all editable; file-backed at `data/config/dimensions.json`; changes take effect on next evaluation)
 - [ ] Upload files to scholar dossier
 - [ ] Multiple reports in sidebar, switch between them, delete a report

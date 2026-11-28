@@ -15,10 +15,16 @@ Azure-native pieces rather than patched.
 ## Status and next steps (as of 2026-11-28)
 
 - **Done:** the plan and every decision in it; phase 0 (Azure prerequisites, price and quota checks, all spikes passed on the Sandbox models).
-- **Not started:** phase 1. The project owner decided on 2026-11-28 not to start it yet. No migration code has changed. The only repository additions are this file and `scripts/azure-spikes/`, on the `gc-deploy` branch. There is no Bicep and no staging environment. GCP production is untouched.
-- **Waiting on the project owner:** (1) the go-ahead to start phase 1; (2) a quota request in small-productions for `gpt-6-luna`, then `gpt-6.1-terra`, whenever the LLM should move off the Sandbox resource; (3) the $150 budget alert, skipped for now; (4) the current Gemini monthly spend, which would size the OpenAI and search budget; (5) whether small-productions credits cover `gpt-6.1-terra`, `gpt-6-luna` and web search; (6) the one-time cleanup of the Cleanup ledger items.
-- **Content-filter behaviour** is untested until real red-flag content runs in end-to-end tests. **Postgres database sizes** have not been measured. **Staging** does not exist yet and needs the Bicep template from workstream A.
-- **When phase 1 is approved:** start two worktree sessions, A (infrastructure) and B (LLM conversion), from `gc-deploy` (see the branch note below). Both read this file first. Workstream A starts with the `sslmode` fix, the scheduler switch and the storage cleanup first, then Bicep. Workstream B starts with `services/llm.py`. List the Azure resources and the estimated cost before creating any staging resources.
+- Workstreams A and B started from `gc-deploy` at `65ec49d` and were integrated for staging and the production cutover.
+- **Local acceptance:** the staging candidate passed 284 local regression tests and all 12 live Azure end-to-end cases in Python 3.12. The test inputs and databases were synthetic.
+- **Source rehearsal:** the existing GCP CLI identity could access `portfolio-db-url` and `academic-db-url` in Secret Manager and open both production databases through Cloud SQL Auth Proxy. PostgreSQL 16 read-only snapshots restored on a local PostgreSQL 16 instance. All 14 table counts matched: 1,226 rows in `vc_portfolio` and 8,697 in `academic`. All 268 workspace file references in the snapshot matched the authorised GCS copy.
+- **Staging data and infrastructure:** the approved Central US foundation, PostgreSQL, backend and frontend are running in `small-productions/rg-vc-agent`. Both PostgreSQL archives restored with all 14 table counts matching. The approved `entities/`, `scholars/` and `config/` copy matched all 585 file paths and byte lengths (382,429,209 bytes), 371 directory markers and 12 SHA-256 samples in Azure Files. Three restored workspace files and their historical versions also matched hashes through the public staging API.
+- **Staging application:** verified the deployed SPA, password gate, same-origin API and disabled schedulers. Real calls passed one-shot conversation chaining, PDF Agent read and write, native web search, five presets, Inbox routing, scholar chat and managed-identity transcription. Headed Chromium passed entity creation, upload, Inbox, chat, preset output, both screening views, discrepancy review and scholar details.
+- **Uploads:** workspaces now send larger files and ZIPs in chunks of up to 8 MiB. Sessions can retry a chunk without duplicating bytes or versions. The upload limit remains 1 GiB per file and ZIP, and completed workspace files and versions keep their existing download URLs. Headed Chromium uploaded and downloaded a 36 MiB file with matching SHA-256. API uploads and normal downloads matched at 48 MiB and at the 1 GiB limit (1,073,741,824 bytes). A 34,603,285-byte ZIP unpacked into the expected directory structure. Staging also rejected files and chunks above their limits and cancelled a partial session without publishing a node. [Static Web Apps quotas](https://learn.microsoft.com/en-us/azure/static-web-apps/quotas)
+- **Academic staging:** a full bootstrap completed on a separate test dossier using a public profile. It persisted Google Scholar papers and stats, news, patents, startups and red-flag source snapshots. Keep Semantic Scholar anonymous with its current retries. On November 27, GCP heartbeat runs returned 32 and 413 papers. A staging replay for the same author returned all 413 papers after one HTTP 429 on the last page and a successful retry.
+- **Long chat acceptance:** ordinary Chat and workspace Agent messages now both use the existing background job API. The same long diligence prompt that returned HTTP 500 at 45 seconds received HTTP 202 in 0.15 seconds on staging. Headed Chromium resumed polling after a reload and rendered the result after 70.2 seconds (2,368 words and 22 links). A second reload confirmed the reply was stored. The task uses the same Responses model, attachments, and session chain as Chat mode. [Static Web Apps API constraints](https://learn.microsoft.com/en-us/azure/static-web-apps/apis-overview#api-constraints)
+- **Production is live** on Azure revision `vcagent-production--0000002`. The write freeze lasted 13 minutes 30 seconds. See the [cutover record](#cutover-record) for the verified data, application and rollback state.
+- Both Azure stacks use the existing Sandbox Responses deployments and Central US transcription resource. A $150 Azure resource-group budget has an actual-spend alert at $120. A dedicated production model quota in small-productions, credits coverage, additional content-filter stress testing and cleanup remain open.
 - **Branch base is `gc-deploy`, not `main`.** Checked on 2026-11-28: `gc-deploy` is 56 commits ahead of `main` and holds all the deployable code (`backend/Dockerfile`, `entrypoint.sh`, the Postgres-aware `config.py` including `_to_sync_url`, config seeding, `deploy_cloudrun.sh`, Firebase config). `main` lacks every one of those, so the migration cannot be built from it. Of the 15 commits that `main` has and `gc-deploy` lacks, 14 are cherry-picked duplicates already on `gc-deploy`; only one, a documentation commit, is unique. This file and `scripts/azure-spikes/` are committed on `gc-deploy`.
 
 ## Decisions
@@ -162,7 +168,7 @@ USD per 1M tokens, Global Standard, short context, from the Azure retail prices 
 | `gpt-5.6-luna` | 0.20 | 0.02 | 1.20 | 2028-01-11 |
 | `gpt-6.1-sol` | 2.00 | 0.10 | 10.00 | not recorded |
 
-Prices for `gpt-6.1-terra` and `gpt-6-luna` were not found because the price API throttled the query. Web search is billed as Grounding with Bing at $14 per 1,000 search transactions, on top of tokens, and a model can issue several searches per call.
+Microsoft publishes Global Standard short-context input/cached input/output prices of $1.00/$0.05/$5.00 per million tokens for `gpt-6.1-terra` and $0.10/$0.01/$0.50 for `gpt-6-luna`. Long-context rates differ. Grounding with Bing publishes $14 per 1,000 search transactions, on top of tokens, and a model can issue several searches per call. [Terra list prices](https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-1-terra-now-generally-available-in-microsoft-foundry-build-agents-that-see/4567769) · [Luna list prices](https://azure.microsoft.com/en-us/blog/gpt-6-astra-sol-and-luna-for-production-agents-in-microsoft-foundry/) · [Grounding with Bing](https://www.microsoft.com/en-us/bing/apis)
 
 ### Monthly infrastructure estimate
 
@@ -171,13 +177,14 @@ Central US retail prices, 730 hours. The last row is an estimate; its price quer
 | Component | Basis | Monthly USD |
 | --- | --- | --- |
 | Container Apps, 2 vCPU / 4 GiB, one replica | $47 if idle all month, $156 if busy all month | 47 to 156 |
-| Container Apps, 1 vCPU / 2 GiB | $23 idle, $78 busy | 23 to 78 |
+| Container Apps, 1 vCPU / 2 GiB | One 730-hour replica at idle or active rates; shared free grant may reduce this | 23 to 79 |
 | Postgres B2s (2 vCPU, 4 GiB) | $0.07684 per hour, plus about $4 for 32 GiB | about 60 |
 | Postgres B1ms (1 vCPU, 2 GiB) | $0.01921 per hour, plus about $4 for 32 GiB | about 18 |
 | Static Web Apps Standard | flat | 9 |
-| Container Registry Basic, Azure Files, Key Vault, Log Analytics | estimate | about 10 |
+| Container Registry Basic | About $0.1666 per day, plus build or overage usage | about 5 |
+| Azure Files Standard LRS, Key Vault Standard, Log Analytics | Allowance for light storage, secrets and log usage | about 5 |
 
-The first design (2 vCPU / 4 GiB with B2s) costs about $125 to $235 before any model or search use, which does not fit $150 all-in. With 1 vCPU / 2 GiB and B1ms it is about $60 to $115. Container Apps charges the busy rate only while the app is processing, so the real figure depends on how often the schedulers and agents run.
+The first design (2 vCPU / 4 GiB with B2s) costs about $125 to $235 before any model or search use, which does not fit $150 all-in. With 1 vCPU / 2 GiB and B1ms it is about $60 to $116. Container Apps charges the busy rate only while the app is processing, so the real figure depends on how often the schedulers and agents run.
 
 ### Quota (checked read-only on 2026-11-28)
 
@@ -198,7 +205,7 @@ The first design (2 vCPU / 4 GiB with B2s) costs about $125 to $235 before any m
 - **LLM calls** use the Foundry resource `Chatgpt0819` in the Sandbox subscription (East US) through `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` in `backend/.env`. Reasoning tier is `gpt-6.1-terra` and fast tier is `gpt-6-luna`.
 - **Audio** uses `gpt-4o-transcribe` on `taihill-agent-resource` in small-productions (Entra auth, deployment-scoped endpoint, separate `AZURE_OPENAI_AUDIO_ENDPOINT` setting). `gpt-4o` is not used.
 - **One setting, two auth modes:** the LLM client uses the API key when `AZURE_OPENAI_API_KEY` is set and Entra managed identity when it is not, so the later move is a configuration change, not a code change.
-- **Pricing** of the chosen models is set aside for now.
+- **Billing:** existing Sandbox Responses deployments and Central US speech deployment are metered by usage. Confirm credits and allow for the Sandbox charges separately from the production resource-group budget.
 - **Owed later:** move the LLM to a resource in small-productions with Entra managed identity once `gpt-6.x` quota is granted there, then delete the key from the environment and Key Vault. Until then the production container reads the key from Key Vault, and model traffic crosses subscriptions and goes to East US.
 - **Standing preference:** new Azure AI work uses Foundry resources (kind AIServices), not classic Azure OpenAI resources (kind OpenAI). Microsoft's resource-types documentation is reported to recommend Foundry resources for most uses and to treat Azure OpenAI resources as optional to upgrade, not deprecated (relayed, not re-checked).
 - The MAI transcription fallback is not needed; `MAI-Transcribe-1.5` is not in the Sandbox catalog.
@@ -216,8 +223,13 @@ Everything created or found in Azure so far. Nothing is deleted without the proj
 | Role Cognitive Services OpenAI User on `taihill-agent-resource` | same | In use | For the signed-in account, local development with Entra |
 | `aoai-vc-agent` (Azure OpenAI) with its `gpt-5.4-mini` and `gpt-4o-transcribe` deployments and role | `rg-vc-agent` | Deleted and purged | Created in phase 0, soft-deleted and then permanently purged at the project owner's request on 2026-11-28; no longer recoverable |
 | `Chatgpt0819` and its key | Sandbox subscription, East US | Not ours | Not cleaned up here; replaced by the change owed later |
-| Budget `vc-agent-150` | none | Never created | Azure refused the creation with an authorization error and asked for an interactive `az login`; skipped at the project owner's request |
+| Budget `vcagent-production-150` | `rg-vc-agent` | Active | Monthly $150 resource-group budget and actual-spend alert at $120. The scope includes staging charges in this resource group and excludes Sandbox model charges |
 | Python environments used for the spikes | local temporary folders | Temporary | Disposable; the scripts themselves are in `scripts/azure-spikes/` |
+| Staging Container App, environment, Static Web App, app identity and Log Analytics | `rg-vc-agent`, Central US | Staging | Resources named `vcagent-staging`, `vcagent-staging-env`, `vcagent-staging-app` and `vcagent-staging-logs` |
+| Staging PostgreSQL, Key Vault, container registry, storage account and file share | `rg-vc-agent`, Central US | Staging | PostgreSQL and Key Vault `vcagent-chuqtmxh3ekpu`. Registry and storage account `vcagentchuqtmxh3ekpu`. Share `vcagent-data` |
+| Staging role assignments and diagnostic setting | `rg-vc-agent` and existing audio resource | Staging | App registry pull, vault reads and audio access. Environment SMB access and diagnostics. Operator vault and FileREST access for the rehearsal. FileREST uses the `fileshares` scope. The initial operator assignment at the ARM `shares` scope can be removed with the staging resources |
+| Production Container App, environment, Static Web App, app identity and Log Analytics | `rg-vc-agent`, Central US | In use | `vcagent-production`, `vcagent-production-env`, `vcagent-production-app` and `vcagent-production-logs` |
+| Production PostgreSQL, Key Vault, registry, storage account and file share | `rg-vc-agent`, Central US | In use | PostgreSQL and Key Vault `vcagent-vhji5622v4al4`. Registry and storage account `vcagentvhji5622v4al4`. Share `vcagent-data` |
 
 ## Operating rules for whoever continues
 
@@ -244,7 +256,7 @@ Everything created or found in Azure so far. Nothing is deleted without the proj
 | Repository | `/Users/caspar/Coding_Projects/vc-agent`, checkout on `gc-deploy` (the branch with the deployable code; `main` is behind it); current deployment guide `docs/DEPLOYMENT_GCP.md`; local `venv/` (Python 3.14, `openai` 2.30.0, `langchain-openai` 1.1.12) |
 | Local tools | `az`, `gcloud`, Ghostscript (`gs`), Node, Cursor |
 
-Not measured yet: the sizes of the two Postgres databases.
+Cloud SQL at the staging snapshot measured 11,050,007 bytes for `vc_portfolio` and 11,123,735 bytes for `academic`.
 
 ## Schedulers have no global off switch
 
@@ -286,26 +298,43 @@ Two worktree sessions run in parallel after phase 0 and meet in staging. Each Az
 3. **Workstream B: LLM conversion**, in four commit groups with tests rewritten alongside: (a) `llm.py` core and the audio client; (b) chat on Responses with the column rename; (c) grounded sources, digests, verification and the web-search tool; (d) LangChain agents, PDFs and the legacy removals.
 4. **Phase 3: staging.** Temporary environment from the same Bicep, restored from a copy of production data, schedulers off. Run all three acceptance layers.
 5. **Phase 4: cutover.** The runbook below, after the project owner's separate approval.
-6. **Phase 5: stabilize and retire.** Watch for a week, delete staging, then decommission GCP.
+6. **Phase 5: stabilize and retire.** Watch the production deployment, then remove staging and retire GCP on the agreed cleanup dates. Retain the GCP backup and bucket through the rollback window.
 
 Commit order keeps a safe fallback: the infrastructure commits come first and can ship with Gemini unchanged if staging shows the LLM conversion is not ready.
 
 ## Cutover runbook
 
-The window is about 2 hours, overnight or at a weekend, with users told in advance about the new URL and the new login. Prerequisites: staging has passed all acceptance layers and the project owner has approved the cutover.
+Budget about two hours for the write freeze and final copy rehearsal. Provision the production foundation and private bootstrap before that window, after the owner approves the production resource list, estimated cost and cutover. The production foundation passed Azure Provider validation in Central US. Use a distinct application password, database password, vault, file share and site. Promote the accepted staging backend digest to the production registry and publish the identical frontend build artifact. Production can use the same Sandbox Responses deployments and existing transcription resource described above. Keep `useSemanticScholarKey=false` to preserve the existing anonymous Semantic Scholar access.
 
-1. Confirm no chat jobs are running and no scholars are in `evaluating`; run a final Cloud SQL backup.
-2. Scale Cloud Run to zero so no further writes occur. GCP is stopped, not deleted.
-3. Take the final `pg_dump` of both databases with a version 16 client (`--no-owner --no-acl`) and restore into Azure.
-4. Sync the bucket delta to the Azure Files share, keeping the `entities/`, `scholars/` and `config/` layout.
-5. Clear the old chat chain ids, then start the Azure container with the production scheduler settings.
-6. Smoke test: entity list, open a file and its versions, upload, one-shot chat, one agent chat, one preset, a scholar page, discrepancies.
-7. Point users at the Static Web Apps URL and share the new password.
-8. If step 6 fails, scale Cloud Run back up and restore service on GCP.
+The production foundation provisions the same resource types and SKUs as staging. The Central US estimate is about $60–116 per 730 hours per stack, plus actual model, search, transcription and data-transfer use. During the overlap both provisioned stacks contribute to the bill. See the monthly infrastructure estimate above for the itemized costs.
 
-After cutover, writes land only on Azure, so rolling back after the first hours would lose that data unless it is synced back.
+1. Confirm the production PostgreSQL, registry, file share, role assignments, Container Apps mount and Static Web Apps site are ready. Keep the bootstrap internal. Apply only the observed Container Apps egress IPv4 addresses and operator IP to PostgreSQL. Set `enableProductionSchedulers=false` for the first application revision and verify password-gate configuration.
+2. Announce the write-freeze window and confirm users have stopped active chat jobs and scholar evaluations. Capture the exact Cloud Run traffic, tags and scaling settings for rollback. The last read-only check found one revision taking 100% of traffic and no traffic tags. Recheck tags at cutover because zero manual scaling leaves tag-only revisions reachable.
+3. Freeze GCP writes with `gcloud run services update vc-agent-backend --region=us-central1 --scaling=0 --project=vc-agent-taihill`. Confirm the Cloud Run URL refuses new service traffic and active requests have drained. Create and verify the final Cloud SQL backup after that freeze using `gcloud sql backups create --instance=vc-agent-db --project=vc-agent-taihill`. [Cloud Run manual scaling](https://docs.cloud.google.com/run/docs/configuring/services/manual-scaling)
+4. Take final read-only PostgreSQL 16 custom-format dumps of `vc_portfolio` and `academic` through Cloud SQL Auth Proxy. Restore the new production databases with `pg_restore --no-owner --no-acl --exit-on-error --single-transaction`. Compare row counts against the same source snapshots before the first application startup. Copy the latest GCS generations for `entities/`, `scholars/` and `config/` into production Azure Files. Verify all paths and lengths, and compare file and historical version hashes. Use the GCP source for final copies so staging test records and files stay in staging.
+5. Deploy the accepted backend digest, link the production site and confirm the same-origin password gate rejects anonymous data requests. Verify the startup migration of legacy chat chain IDs. Check the entity list, a migrated file and its versions, a large synthetic upload, one-shot and workspace Agent chat, a preset, a scholar page and the discrepancy panel.
+6. When the owner accepts the checks, share the production URL and new login through the approved channel, then enable the schedulers on the single production replica. Keep GCP Cloud Run disabled. Retain the database and bucket for the rollback window before any permanent cleanup.
+7. If checks fail before Azure accepts meaningful writes, restore the recorded GCP traffic and scaling settings. For automatic scaling, use `gcloud run services update vc-agent-backend --region=us-central1 --scaling=auto --project=vc-agent-taihill`. Confirm the old service is serving again before reopening it to users. If Azure has accepted meaningful writes, reconcile both databases and file changes before reopening GCP writes.
+
+Permanent GCP deletion is a separate operation at the end of the rollback window. Verify the final backups, the production write path and retention decisions before deleting the Cloud Run service, Cloud SQL instance, GCS bucket, Artifact Registry or Firebase site.
+
+## Cutover record
+
+- On 2026-11-28, Cloud Run scaling moved from automatic to manual zero at the start of the 12:40:17 EST write-freeze window. Both original ingress paths returned HTTP 503, and both databases had zero active sessions or registered pending operations. The final on-demand Cloud SQL backup `1795887642933` reached `SUCCESSFUL` and remained available after stopping the instance.
+- The two final read-only PostgreSQL 16 archives restored before application startup. All 14 table counts matched, with 1,226 rows in `vc_portfolio` and 8,697 in `academic`. The three GCS prefixes supplied 585 files and 382,429,598 bytes. Azure Files matched every path, byte length and SHA-256. The restored databases linked to 268 workspace file references and 15 scholar profiles.
+- [Production](https://calm-glacier-01d8add10.5.azurestaticapps.net) serves the accepted staging frontend, and its backend image matches `sha256:3d1cf83f89261e3f89cbc5c845c90994096b373707e7ac4fddb144cb490b48c7`. Protected acceptance verified the legacy chat-chain migration, current files and three historical versions, discrepancy and scholar data, a 36 MiB upload and download, Chat history, text and PDF Agent file writes, Extract Info, and managed-identity transcription. Chromium rendered the original long diligence prompt in 64.3 seconds and confirmed the stored reply after reload. Temporary test entities were removed.
+- Azure blocked one synthetic Agent prompt in both environments before executing tools. The normal business text and PDF tools passed with the same default content-filter policy. Production opened at 12:53:47 EST after 810 seconds. The live revision served 100% of traffic, rejected anonymous access, ran the scheduler on one replica and used anonymous Semantic Scholar.
+- Keep the original GCP resources and final backup through 2026-12-28. Cloud Run remains at manual zero with revision `vc-agent-backend-00028-8z9` on the saved traffic configuration. Cloud SQL is stopped with activation policy `NEVER`. For rollback, reconcile any Azure writes against the frozen GCP baseline before restoring service. Restart Cloud SQL with activation policy `ALWAYS`, restore automatic Cloud Run scaling, and verify both GCP ingress paths. GCS soft-delete retention is seven days and GCP Cloud SQL point-in-time recovery was disabled at cutover. The retained source resources and verified backup preserve the rollback baseline.
+
+### Post-cutover verification
+
+On 2026-11-28, the read-only production check confirmed a healthy revision with all traffic on the recorded backend digest. Anonymous portfolio requests returned HTTP 401. Authenticated portfolio and academic APIs returned HTTP 200, the heartbeat was running, and the academic list contained all migrated scholar IDs. Three sampled baseline files and their historical versions matched their checksums. The 12 publicly served frontend files matched the accepted artifact. The GCP Cloud Run service remained at zero, and the stopped Cloud SQL instance still had the final successful backup.
+
+The release branch was assembled from both migration worktrees using the accepted build inputs. The backend matched all 177 files in the container build context. A clean, lockfile-based frontend build reproduced all 13 files in the release archive, and the three Bicep templates reproduced the deployed ARM definitions. The integrated source passed 284 local regression tests and 12 separate live Azure end-to-end tests with synthetic data.
 
 ## Acceptance criteria
+
+Before deploying, run the local application tests against Azure OpenAI with the configured API key. Keep the dotenv file in backend/.env and point the test process at it using VC_AGENT_AZURE_TEST_ENV_FILE. Run tests/test_azure_agent_e2e.py from backend. The fixtures create temporary databases and synthetic workspace files. A separate synthetic WAV file and an audio endpoint enable the transcription case; audio uses Entra. The local suite covers actual Agent tool calls, native web search, attachment extraction, write-back, scholar chat, Inbox routing and the main presets. Validate linked SWA ingress, managed identities, the SMB mount and restored data in the deployed stack.
 
 The bar is that every workflow runs end to end after the model switch: tool use, structured output and orchestration. Output quality is not compared with Gemini.
 
@@ -328,14 +357,14 @@ The spikes ran in phase 0 so that failures were found before the build, not in s
 | Token refresh in a long-lived process | Managed-identity token expires | Result: callable key works sync and async (async needs the async credential and `aiohttp`); refresh past one token lifetime not waited out | Wrap the credential in a token provider |
 | Quota or model access in small-productions | New subscriptions often start with low limits | Result: zero quota for every `gpt-6.x`, `gpt-5.5` and standard `gpt-5.4` there; the Sandbox resource is used for now | Request quota (see Verified facts), then move the LLM |
 | Content filter blocks misconduct news | `red_flags_watch` handles exactly this content | E2E with real red-flag cases | Custom filter policy request |
-| Container Apps 240 s ingress timeout | Cloud Run allowed 3600 s | Time the longest one-shot chat and a large upload | Move that path to polling, as agent mode already is |
+| Static Web Apps API 45 s request limit | Long responses can exceed the HTTP request limit | The diligence prompt succeeded in the revised Chat flow, including reload and final browser rendering | Keep Chat message execution in the same background job lifecycle as workspace Agent mode |
 | SMB filename restrictions | Future uploads may contain forbidden characters | Sanitizer unit tests; current 959 objects are already clean | Premium NFS later |
 | Bing-backed search leaves the Azure compliance boundary | Queries may go outside Azure and are billed per Bing request | Accepted for this project; the doc cites the Web IQ terms | Disable the tool via the feature flag |
 | Budget | $150 covers infra, OpenAI and search together | Cost estimate in phase 0, budget alert at 80 percent | Shrink the container or SWA tier before touching LLM usage |
 
 ## Budget, rollback and GCP decommission
 
-**Budget.** $150 per month all-in. The estimate is in Verified facts: the previously chosen 2 vCPU / 4 GiB container with Postgres B2s is about $125 to $235 before any model or search use, so it does not fit; 1 vCPU / 2 GiB with B1ms is about $60 to $115. The estimate and a Cost Management budget alert at 80 percent come before any resource is created. If it does not fit, the order of cuts is: container to 1 vCPU / 2 GiB, Static Web Apps to Free with CORS, then discuss the limit; LLM use is not reduced to fit.
+**Budget.** $150 per month all-in. The estimate is in Verified facts: the previously chosen 2 vCPU / 4 GiB container with Postgres B2s is about $125 to $235 before any model or search use, so it does not fit; 1 vCPU / 2 GiB with B1ms is about $60 to $116. The estimate and a Cost Management budget alert at 80 percent come before any resource is created. If it does not fit, the order of cuts is: container to 1 vCPU / 2 GiB, Static Web Apps to Free with CORS, then discuss the limit; LLM use is not reduced to fit.
 
 **Startup credits (unconfirmed).** Microsoft's pages, as relayed by another session and not checked against the actual account, say credits cover Foundry models sold and billed directly by Azure (the "Direct from Azure" collection), exclude third-party models and Marketplace purchases, and apply only on the sponsorship subscription. Coverage of web search (Grounding with Bing) is not stated anywhere, so it is unknown. To confirm: whether small-productions is the sponsorship subscription, and whether `gpt-6.1-terra` and `gpt-6-luna` are Direct from Azure.
 

@@ -1,5 +1,8 @@
 # Deployment: Firebase Hosting (frontend) + Cloud Run + Cloud SQL (backend)
 
+This document describes the previous GCP deployment and is retained for rollback context. Production is hosted on Azure. The [Azure deployment guide](DEPLOYMENT_AZURE.md) covers current operations, and the [migration record](AZURE_MIGRATION.md#cutover-record) records the stopped GCP resources, backup and rollback requirements.
+
+
 Two-service deploy on Google Cloud. Firebase Hosting serves the Vite SPA;
 Cloud Run runs the FastAPI backend; **Cloud SQL Postgres** holds the two
 structured databases; **GCS** holds the workspace blob + scholar dossier

@@ -4,6 +4,18 @@ Future-development items that are known but not yet scheduled. Newest first.
 
 ---
 
+## Check long-running API calls through Azure Static Web Apps
+
+Azure Static Web Apps caps linked API requests at 45 seconds. In staging, verify the linked backend serves the forwarded /api path, then time one-shot chat with web search and large workspace uploads through the actual SWA URL. A path that exceeds the limit needs a short request followed by polling or a separate upload design before cutover. [Microsoft Learn](https://learn.microsoft.com/en-us/azure/static-web-apps/apis-overview#api-constraints)
+
+---
+
+## Separate the three-path live scenarios from local pytest collection
+
+The raw pytest suite on baseline 65ec49d collects 28 functions in test_three_paths_e2e.py that require a TestResult argument supplied by the script runner. They fail setup with a missing r fixture. Keep the live scenario coverage while making the intended runner explicit before staging acceptance. During Phase 1, a combined local run also saw a single SQLite lock while resetting the inbox test database. The next run passed the inbox tests.
+
+---
+
 ## Audit other `Literal[...]` status fields for cancellation-grade extensibility
 
 **Status:** not started · **Priority:** LOW · **Filed:** 2026-05-11

@@ -6,6 +6,8 @@ This folder is the canonical source for technical documentation.
 
 - `../README.md` - Product overview, quick start, and links.
 - `DEVELOPER_GUIDE.md` - Local setup, workflow, troubleshooting, and deployment notes.
+- [Azure deployment guide](DEPLOYMENT_AZURE.md) - Production and staging operations.
+- [Azure migration record](AZURE_MIGRATION.md#cutover-record) - Cutover evidence and GCP rollback.
 - `TRACING.md` - LangSmith tracing scope, env setup, verification, and troubleshooting.
 - `ARCHITECTURE.md` - Backend/frontend architecture, data flow, storage model, and extension points.
 - `API_REFERENCE.md` - Endpoint contracts and data models.
@@ -34,7 +36,7 @@ Implemented design specs kept for rationale ("why did we do it this way"), not i
 
 ## Update Checklist
 
-- If **REST / chat contracts** change, update `API_REFERENCE.md` (`202` vs `200`, `use_deep_agent`, job polling, tool names, env vars).
+- If **REST / chat contracts** change, update `API_REFERENCE.md` (message and preset modes, job polling, tool names, env vars).
 - If **`metadata_json` / pre-process** behavior or response shapes change, update `API_REFERENCE.md` and the **metadata** subsection in `ARCHITECTURE.md` (and the services tree or test list in `DEVELOPER_GUIDE.md` when files move).
 - If **runtime behavior or data flow** change, update `ARCHITECTURE.md` (chat tools, artifact policy, frontend refresh).
 - If **setup, tests, or dev workflow** change, update `DEVELOPER_GUIDE.md`.
@@ -66,5 +68,5 @@ Implemented design specs kept for rationale ("why did we do it this way"), not i
 | Architecture, two-layer storage, agent goals, service modules, SQL tables | `ARCHITECTURE.md` → Academic Tracking Module (v2) |
 | 38 API endpoints, request/response schemas, data models | `API_REFERENCE.md` → Academic Tracking (v2) |
 | E2E tests, manual testing checklist | `DEVELOPER_GUIDE.md` → Testing |
-| Config vars (ACADEMIC_GEMINI_MODEL, etc.) | `backend/.env_sample` |
+| Academic configuration and shared Azure model settings | `backend/.env_sample` |
 | Module overview, code structure, design decisions | `../CLAUDE.md` → Academic Tracking Module (v2) |

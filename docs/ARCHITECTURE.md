@@ -125,27 +125,9 @@ class StorageAdapter(ABC):
     async def ensure_dir(self, relative_path: str) -> None
     async def exists(self, relative_path: str) -> bool
     async def file_checksum(self, relative_path: str) -> str
-    async def file_size(self, relative_path: str) -> int
-    # upload strategy
-    def mint_upload(self, storage_key, *, content_type, size, ttl_seconds) -> UploadPlan
-    async def finalize_upload(self, storage_key: str) -> tuple[int, str]
 ```
 
-Two concrete adapters ship:
-
-- **`LocalFilesystemAdapter`** — default. Reads/writes under `DATA_ROOT`. `mint_upload` returns `use_direct_upload=True` so the browser falls back to `POST /workspace/file`; there's no body-size pressure locally.
-- **`GcsSignedUrlAdapter`** — activates on Cloud Run when `GCS_BUCKET` is set. Inherits all filesystem I/O from Local (the bucket is FUSE-mounted at `DATA_ROOT`), but `mint_upload` issues a v4 signed PUT URL via the GCS IAM SignBlob API so the browser uploads bytes directly to `storage.googleapis.com`, bypassing Cloud Run's 32 MB request-body ceiling.
-
-The same adapter protocol supports any future deploy variant (S3, Azure Blob, SharePoint) — subclass `LocalFilesystemAdapter`, override `mint_upload` + `finalize_upload`, swap the adapter at startup. Routers and services never branch on the strategy.
-
-**Signed-URL upload flow** (prod; local dev falls through to legacy direct-POST):
-```
-POST /workspace/upload-init        → {upload_id, upload_url, storage_key, use_direct_upload}
-PUT  storage.googleapis.com/...    → bytes direct to GCS (XHR, emits upload.onprogress)
-POST /workspace/upload-commit      → reads size + sha256 from GCS, calls
-                                      WorkspaceService.register_uploaded_blob
-```
-`register_uploaded_blob` was factored out of `write_file` so both the legacy direct-POST path and the new signed-URL commit path go through the same DB-registration + audit-log code.
+`LocalFilesystemAdapter` handles workspace I/O under `DATA_ROOT`, whether it points to a local directory or a mounted Azure Files share. The workspace API accepts multipart file, folder and ZIP uploads. The workspace node keeps the display name, and new blobs use SMB-safe names under their node IDs.
 
 #### Workspace provenance enforcement
 
@@ -159,7 +141,7 @@ This prevents agents from accidentally destroying original materials while allow
 
 #### 3-layer agent context
 
-The Deep Agent system prompt is assembled from three layers so the agent understands the workspace without needing to browse on every turn:
+The workspace Agent context is assembled from three layers so the agent understands the workspace without needing to browse on every turn:
 
 1. **Auto-generated tree** — `WorkspaceService.build_annotated_tree_text()` renders the full workspace tree as indented text (folders, files, sizes). Injected into the system prompt so the agent can reference file paths immediately.
 2. **Node descriptions** — Each file/folder can have a one-line description (set via `workspace_annotate`). These appear inline in the tree text, giving the agent semantic context about what each file contains.
@@ -167,13 +149,13 @@ The Deep Agent system prompt is assembled from three layers so the agent underst
 
 #### Workspace node metadata and async pre-process
 
-- **`workspace_nodes.metadata_json`** stores one JSON object as SQLite **TEXT** (nullable). Contains descriptions, native file metadata, Gemini-preprocessed summaries, and `intake_routing` (set by Process Inbox).
+- **`workspace_nodes.metadata_json`** stores one JSON object as nullable **TEXT**. Contains descriptions, native file metadata, model-preprocessed summaries, and `intake_routing` (set by Process Inbox).
 - **API surface:** Responses use a parsed **`metadata`** field (`dict` or `null`).
 - **Single-file pre-process:** `POST /entities/{id}/workspace/node/{node_id}/metadata-preprocess` enqueues a background job. Successful runs **merge** into existing JSON:
   - **`native_file_metadata`** — local parser output (size, MIME, page count, PDF/Office headers)
-  - **`gemini_preprocessed`** — Gemini extraction (`one_liner`, `summary`, `document_kind`, etc.)
+  - **`gemini_preprocessed`** — current Azure OpenAI extraction under the historical metadata key (`one_liner`, `summary`, `document_kind`, etc.)
   - **`description`** — promoted from `gemini_preprocessed.extraction.one_liner` (top-level key, consumed by tree endpoint, agent context, and frontend). Only set if not already present (manual annotations via `workspace_annotate` take precedence).
-- **File format support:** PDFs are compressed via ghostscript (`/ebook` 150 DPI → `/screen` 72 DPI fallback) then sent as native binary to Gemini; oversized PDFs fall back to pypdf text extraction. OOXML (docx/pptx/xlsx) extracted via zipfile XML parsing. Legacy office (doc/ppt/xls) converted via LibreOffice headless then extracted. All extraction flows through `office_extractors.extract_office_text()` and `document_text.extract_pdf_text()` / `compress_pdf()`.
+- **File format support:** PDFs are compressed via ghostscript (`/ebook` 150 DPI → `/screen` 72 DPI fallback) then sent as Azure OpenAI file inputs; oversized PDFs fall back to pypdf text extraction. OOXML (docx/pptx/xlsx) extracted via zipfile XML parsing. Legacy office (doc/ppt/xls) converted via LibreOffice headless then extracted. All extraction flows through `office_extractors.extract_office_text()` and `document_text.extract_pdf_text()` / `compress_pdf()`.
 - **Caveats (MVP):** No SQL-backed job table — status is **lost on API restart**. Idempotency: starting pre-process for the same entity + node while **pending/running** returns the existing **`job_id`**.
 
 #### Entity-level metadata (`entities.metadata_json`)
@@ -239,10 +221,10 @@ This keeps the workspace tree free of empty-folder noise on day 1 while giving t
 
 **Path A — loose files** (one file dropped directly in `Inbox/foo.pdf`):
 1. **Pass 1**: per-file metadata extraction (reuses the single-file `metadata_preprocess_jobs` runner). Merges `native_file_metadata` + `gemini_preprocessed` and surfaces `extraction.one_liner` as `metadata.description` so the agent context tree shows it immediately.
-2. **Pass 2**: one synoptic Gemini call (`prompts/inbox_grouping.md`) sees all extracted summaries plus the **live state of every taxonomy parent** (their existing subfolders) plus `WORKSPACE_NOTES.md`. Returns groups: each group either creates a new named subfolder under a taxonomy parent, joins an existing subfolder, places loose files directly under a parent, or marks a file as `needs_triage`. Filename collisions inside a group are auto-disambiguated (`memo.txt`, `memo (1).txt`, …).
+2. **Pass 2**: one Azure OpenAI grouping call (`prompts/inbox_grouping.md`) sees all extracted summaries plus the **live state of every taxonomy parent** (their existing subfolders) plus `WORKSPACE_NOTES.md`. Returns groups: each group either creates a new named subfolder under a taxonomy parent, joins an existing subfolder, places loose files directly under a parent, or marks a file as `needs_triage`. Filename collisions inside a group are auto-disambiguated (`memo.txt`, `memo (1).txt`, …).
 
 **Path B — user-uploaded folders** (e.g. `Inbox/Series A Closing Binder/...`):
-1. **Step B1**: one fast Gemini call (`prompts/inbox_folder_routing.md`) routes from **structure alone** — folder name + tree listing + destination state, no file bytes read. Returns one of `place_whole | join_existing | needs_sampling | unpack | needs_triage`.
+1. **Step B1**: one fast Azure OpenAI call (`prompts/inbox_folder_routing.md`) routes from **structure alone** — folder name + tree listing + destination state, no file bytes read. Returns one of `place_whole | join_existing | needs_sampling | unpack | needs_triage`.
 2. **`place_whole`** moves the entire folder under a taxonomy parent (optionally renaming the root). **`join_existing`** merges contents into an existing subfolder. **`needs_sampling`** triggers per-file extraction on up to `WORKSPACE_INTAKE_SAMPLE_SIZE` files (diversified across subfolders), then re-runs B1 with the samples as additional context. **`unpack`** flattens the subtree into `Inbox/` so Path A handles each file individually next iteration. **`needs_triage`** leaves the folder in place.
 3. **Background per-file extraction** is enqueued for every placed file via the existing `metadata_preprocess_jobs` queue — non-blocking, runs sequentially after placement so the user sees the binder land instantly and descriptions fill in over time.
 
@@ -262,7 +244,7 @@ This keeps the workspace tree free of empty-folder noise on day 1 while giving t
   }
 }
 ```
-Files with `status: needs_triage` or `error` stay in `Inbox/` with metadata preserved so a future triage flow (manual UI, algorithmic, or agent-driven) can pick them up without re-running Gemini.
+Files with `status: needs_triage` or `error` stay in `Inbox/` with metadata preserved so a future triage flow (manual UI, algorithmic, or agent-driven) can pick them up without re-running extraction.
 
 **Validation guards**: routing destinations are validated against `WORKSPACE_TAXONOMY` so a misbehaving LLM cannot escape into `Inbox/`, `WORKSPACE_NOTES.md`, or arbitrary paths. Invalid `parent` / `existing_folder` / `join_existing` values trigger `needs_triage` instead.
 
@@ -272,21 +254,22 @@ Files with `status: needs_triage` or `error` stay in `Inbox/` with metadata pres
 
 `POST /entities/{id}/workspace/upload` already preserves directory trees via the multipart filename field — the frontend's `api.workspace.uploadFolder` passes `webkitRelativePath` as the filename so the backend reconstructs the tree via `_ensure_parents`.
 
-`POST /entities/{id}/workspace/upload-zip` accepts a single zip and unpacks it under `Inbox/<root>/`. If every entry shares a single root directory, that root is used verbatim (no double-nesting); otherwise the zip's filename is used as the wrapper. Guards: total zip size ≤ `WORKSPACE_MAX_ZIP_BYTES` (default 500 MB), per-entry size ≤ `WORKSPACE_MAX_FILE_BYTES`, zip-slip rejection (entries with `..` or absolute paths).
+`POST /entities/{id}/workspace/upload-zip` accepts a single zip and unpacks it under `Inbox/<root>/`. If every entry shares a single root directory, that root is used verbatim (no double-nesting); otherwise the zip's filename is used as the wrapper. Guards: total zip size ≤ `WORKSPACE_MAX_ZIP_BYTES` (default 1 GiB), per-entry size ≤ `WORKSPACE_MAX_FILE_BYTES`, zip-slip rejection (entries with `..` or absolute paths).
 
-#### Portfolio chat (one-shot + optional Deep Agent)
+The hosted frontend uses [chunked uploads](API_REFERENCE.md#chunked-uploads) for large files and ZIP archives. Chunks are limited to 8 MiB. The API stages bytes on its single replica until background publication succeeds.
 
-- **Effective mode** for `POST .../messages`: `use_deep_agent` in the JSON body if provided, otherwise `CHAT_USE_DEEP_AGENT` in settings.
-- **One-shot path:** synchronous model call (`generate_with_context`); response **`200`** with `ChatMessageResult` (no tools; no file writes from chat in this path).
-- **Deep Agent path:** user message is saved immediately; a **`chat_completion_jobs`** row is created; response **`202`** with `job_id` and `user_message`. **`run_chat_agent_job`** runs after the response (FastAPI `BackgroundTasks`), executes the graph in **`asyncio.to_thread`**, updates **`step_detail`** for polling (tool hooks → status callback). Client calls **`GET .../chat/sessions/{id}/jobs/{job_id}`** until `succeeded` / `failed`, then loads messages.
-- **Presets follow the same mode switch:** `PresetRunRequest.agent_mode` (falling back to `CHAT_DEFAULT_AGENT_MODE`). For agent modes (`react` / `deep_agent`), the preset endpoint returns **`202 Accepted`** with `PresetRunJobAccepted` (mirrors chat send): a synthetic `▶ Run preset: <label>` user message is persisted, a `chat_completion_jobs` row is created with `preset_payload_json` populated, and `run_preset_agent_job` drains in the background. The client polls the **existing** chat-job endpoint (`GET .../chat/sessions/{id}/jobs/{job_id}`) — the frontend's `agentJob` polling loop + spinner status line are reused verbatim. `extract_info` and `legal_review` are both force-pinned to `react` server-side (each has to call workspace tools autonomously and write a JSON deliverable); `red_team` honors the toggle (no auto-promotion).
-- **Tools** (`agent_harness._build_agent_core`): 13 workspace tools + 1 reference tool (`legal_template_read`) — always loaded together. Total: 14.
+#### Portfolio chat
+
+- `POST .../messages` uses `agent_mode` first, then the legacy `use_deep_agent` flag, then `CHAT_DEFAULT_AGENT_MODE`. Chat (`one_shot`) and Agent (`react`) both store the user message and a `chat_completion_jobs` row and return HTTP 202. The client polls the job for progress and can resume polling from the active job ID after a reload. The backend cancels unfinished jobs at startup.
+- Chat uses `run_chat_response_job` with Azure OpenAI Responses, selected attachment content, and the stored response chain. Agent uses `run_chat_agent_job` for ReAct and runs the graph in `asyncio.to_thread`. Agent receives workspace context and a pointer list for selected files. It can read files on demand and write workspace artifacts.
+- Extract Info, Legal Review and both initial-screening presets use a tracked Agent job with `preset_payload_json`. Red Team follows the selected Chat or Agent mode. The client polls the same job endpoint for background presets. Azure's linked Static Web Apps API limit still applies to synchronous presets.
+- The workspace Agent includes 13 workspace tools and the legal-template reference tool. The Azure OpenAI native web-search tool can be enabled.
 
 | Tool | Purpose |
 |------|---------|
 | `workspace_get_tree` | Browse the workspace tree structure |
 | `workspace_list_files` | List files and folders at a specific path |
-| `workspace_read_file` | Read file content: PDFs sent as compressed native binary (Gemini) or extracted text (Kimi); Office/text files as extracted text |
+| `workspace_read_file` | Read file content. PDFs can use Azure file inputs. Office and text files are extracted to text. |
 | `workspace_search_files` | Search for files by name and path |
 | `workspace_create_folder` | Create a folder (with parent auto-creation) |
 | `workspace_move` | Move a file or folder to a new location |
@@ -300,10 +283,9 @@ Files with `status: needs_triage` or `error` stay in `Inbox/` with metadata pres
 | `legal_template_read` | Fetch raw text of a YC SAFE / NVCA reference template by id from the Tier R1 catalog (entity-agnostic; the `legal_review` preset uses it for precise wording comparison when a deal term looks unusual) |
 
 - **Write zones (guardrail):** Agent tools enforce provenance-based write protection. User uploads are read-only to agents; agents create derivative files instead. See "Workspace provenance enforcement" above.
-- **Profiles:** `model_profiles.py` — `gemini_google`, `kimi_moonshot`. **`CHAT_DEFAULT_MODEL_PROFILE`** when `model_profile_id` omitted.
 - **File context in agent mode:** User-selected files are passed as a **pointer list** (path, type, size, description) — no file content is pre-injected. The agent triages by metadata and reads files on demand via `workspace_read_file`. No file count limit (was 8 in the old pre-injection model).
-- **File context in one-shot mode:** `gemini_context.py` — Gemini receives native binary (PDFs compressed via ghostscript); Kimi receives pypdf-extracted text. Office formats extracted via `office_extractors.py` (OOXML direct + legacy via LibreOffice).
-- **Frontend:** `EntityDetail` passes workspace mutation callbacks into `EntityConversation`. After a **successful** deep-agent job, the chat panel triggers workspace revalidation so new or updated files appear without a full page reload.
+- **File context in Chat mode:** `chat_context.py` prepares file and image inputs, transcribes audio through the configured Azure resource, and extracts text from Office files.
+- **Frontend:** `EntityDetail` passes workspace mutation callbacks into `EntityConversation`. After a **successful** Agent job, the chat panel triggers workspace revalidation so new or updated files appear without a full page reload.
 
 ## Data Flow
 
@@ -539,7 +521,7 @@ App (ToastHost for global toasts, e.g. metadata pre-process)
                 │   └── .zone-content (scrolls)
                 │       ├── File tree with folders
                 │       └── FilePreview (PDF/Image/Text/HTML viewer)
-                ├── EntityConversation (.zone--chat-main): sessions, transcript, **Run preset** dashed shortcuts, segmented **Chat / Agent** toggle (persistent mode), Gemini model selector, send button, **async polling** on `202` + status line in textarea; one-shot file limit enforced (10 files max, trimmed on mode switch)
+                ├── EntityConversation (.zone--chat-main): sessions, transcript, **Run preset** dashed shortcuts, segmented **Chat / Agent** toggle (persistent mode), send button, **async polling** on `202` + status line in textarea; one-shot file limit enforced (10 files max, trimmed on mode switch)
                 └── Workspace details/viewer panel
 ```
 
@@ -673,7 +655,7 @@ The architecture supports these future extensions:
 
 ## Academic Tracking Module (v2)
 
-Scholar-centric tracking with 3-layer continuous monitoring. Separate from portfolio — own SQLite DB (`data/academic.db`), own models/schemas/router/services. Full design spec: `design/SCHOLAR_EVALUATION_FRAMEWORK.md`.
+Scholar-centric tracking with 3-layer continuous monitoring. Separate from portfolio — the dedicated Azure PostgreSQL `academic` database or local SQLite `data/academic.db`, with its own models, schemas and services. Full design spec: `design/SCHOLAR_EVALUATION_FRAMEWORK.md`.
 
 ### Architecture
 
@@ -687,7 +669,7 @@ Scholar-centric tracking with 3-layer continuous monitoring. Separate from portf
 │  ScholarDetail        │◄────│    fetch_gs_metrics (SerpAPI)     │     │  Semantic       │
 │   ├─ Report           │     │    crawl_url                      │     │  Scholar API    │
 │   ├─ Timeline         │     │    search_semantic_scholar         │     │                 │
-│   ├─ Evaluation       │     │    fetch_ss_papers                │     │  Gemini API     │
+│   ├─ Evaluation       │     │    fetch_ss_papers                │     │  Azure OpenAI   │
 │   ├─ Publications     │     │    search_web / search_patents    │     │  (+ Google      │
 │   ├─ Profiles         │     │    append_event / sync_sql_index  │     │   Search)       │
 │   └─ Chat             │     │    read_file / write_file (vfs)   │     │                 │
@@ -719,7 +701,7 @@ Scholar-centric tracking with 3-layer continuous monitoring. Separate from portf
 | Layer | Purpose | Technology | Source of Truth |
 |-------|---------|------------|-----------------|
 | **Document Store** | Full scholar state — everything the agent reads/writes | JSON/JSONL/markdown files per scholar dossier | Yes |
-| **SQL Index** | Cross-scholar queries, scheduling, signal feed | SQLite tables (scholars, scholar_events, channels) | No — rebuildable via `sync_sql_index` tool |
+| **SQL Index** | Cross-scholar queries, scheduling, signal feed | SQL tables (scholars, scholar_events, channels) | No — rebuildable via `sync_sql_index` tool |
 
 ### Agent Goals
 
@@ -732,7 +714,7 @@ All goals use the same agent factory and toolkit. The goal prompt determines beh
 | Chat | POST /scholars/{id}/chat/sessions/{sid}/messages | Multi-turn conversation with scholar context |
 | Comparative | POST /scholars/{id}/compare/{other_id} | Side-by-side evaluation of two scholars |
 | Upload processing | POST /scholars/{id}/uploads | Analyse user-uploaded documents |
-| Digest | POST /digest/generate | Weekly portfolio summary (direct Gemini, no agent) |
+| Digest | POST /digest/generate | Weekly portfolio summary through Azure OpenAI |
 
 ### Backend Service Modules
 
@@ -744,7 +726,7 @@ All goals use the same agent factory and toolkit. The goal prompt determines beh
 | `services/academic/chat_service.py` | Background chat job execution |
 | `services/academic/digest_service.py` | Weekly digest generation |
 | `services/academic/dimensions.py` | File-backed dimensions config. `DEFAULT_DIMENSIONS` is loaded at import time from the tracked sibling `dimensions_seed.json` (canonical prompts, shipped via `COPY backend/`). `read/write_dimensions()` manage the runtime `data/config/dimensions.json`; `read_dimensions()` seeds the runtime file from the in-package JSON on first read. `dim_runner.py` calls `read_dimensions()` per tick and passes each dim's prompt directly to `generate_structured()` — no schema/rubric interpolation. |
-| `services/academic/scholar_agent.py` | Deep Agents harness — `invoke_scholar_agent()`, `invoke_scholar_chat()`, `_extract_text()` for Gemini content normalisation |
+| `services/academic/scholar_chat.py` | Azure Responses scholar chat and dossier tools |
 | `services/academic/domain_tools.py` | 12 tools built via `build_scholar_tools(scholar_id)` closure |
 | `services/academic/heartbeat.py` | Background scheduler (stale refresh, channel polling, scheduled digest) |
 | `services/academic/channel_pollers.py` | Google Scholar / Semantic Scholar change detection |
@@ -769,7 +751,7 @@ All goals use the same agent factory and toolkit. The goal prompt determines beh
 
 8. **Event date vs discovery date**: The `append_event` tool accepts an optional `event_date` parameter (ISO date string) for when the event actually occurred (e.g., `"2017-06-01"` for a company founding). If omitted, defaults to current time. Events in the document store record both `date` (when it happened) and `discovered_at` (when the agent found it). The Timeline UI shows both dates when they differ.
 
-9. **Gemini content block handling**: Gemini models may return `.content` as a list of content blocks (`[{"type": "text", "text": "..."}]`) rather than a plain string. `_extract_text()` in `scholar_agent.py` normalises this before the reply is stored in the DB or dossier trace files.
+9. **Responses output handling.** Scholar chat runs dossier tool calls and stores the assistant response after normalization. Azure content refusals surface as errors.
 
 ### SQL Tables (academic.db)
 
