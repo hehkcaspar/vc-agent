@@ -15,8 +15,8 @@ from app.database import AsyncSessionLocal
 from app.datetime_support import utc_now, utc_now_iso
 from app.models import Entity, WorkspaceNode
 from app.schemas import metadata_json_to_dict
-from app.services.gemini_context import build_context_parts
-from app.services.direct_llm import generate_json_one_shot
+from app.services.chat_context import build_context_parts
+from app.services.responses_chat import response_text, run_chat_response
 from app.services.json_loose import parse_json_loose
 from app.services.file_lookup_normalize import normalize_file_lookup_result
 from app.services.native_file_metadata import extract_native_file_metadata
@@ -229,28 +229,19 @@ async def run_metadata_preprocess_job(job_id: str) -> None:
             source=native_source,
         )
 
-        raw_json = await asyncio.to_thread(
-            generate_json_one_shot,
-            system_instruction,
-            [],
-            user_message,
-            context_parts,
-            False,
-            None,
+        response = await run_chat_response(
+            instructions=system_instruction, message=user_message,
+            attachments=context_parts, json_object=True, tier="fast",
         )
+        raw_json = response_text(response)
         try:
             parsed = parse_json_loose(raw_json)
         except json.JSONDecodeError as e:
             raise ValueError(f"invalid_model_json: {e}") from e
         normalized = normalize_file_lookup_result(parsed)
-        model_id = (
-            settings.GEMINI_METADATA_EXTRACTION_MODEL
-            or settings.GEMINI_MODEL
-            or ""
-        )
         block = {
             "at": utc_now_iso(),
-            "model": model_id,
+            "model": response.model,
             "kind": "file_lookup",
             "extraction": normalized,
         }

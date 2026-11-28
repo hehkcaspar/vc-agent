@@ -35,7 +35,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 from ...config import settings
-from .llm_client import generate_structured
+from app.services.research_llm import generate_structured
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +145,6 @@ class IdentityVerifier:
         prompt = _build_prompt(self.ctx, source_type, candidate, enrichment)
         try:
             verdict = await generate_structured(
-                model=settings.ACADEMIC_GEMINI_MODEL,
                 prompt_parts=[prompt],
                 response_schema=IdentityVerdict,
                 system_instruction=_SYSTEM_INSTRUCTION,

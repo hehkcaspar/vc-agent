@@ -1,4 +1,4 @@
-"""Layer 2 source — red flag detection via Gemini grounded search.
+"""Layer 2 source — red flag detection via Azure web search.
 
 Concept 7 from the framework. Uses Path 2 (grounded search) to scan
 Retraction Watch, PubPeer, news outlets, and general web for
@@ -122,7 +122,7 @@ async def run(
     )
 
     try:
-        from ..llm_client import grounded_search_json  # type: ignore
+        from app.services.research_llm import grounded_search_json  # type: ignore
     except ImportError:
         logger.info("red_flags_watch: llm_client not yet available; skipping")
         snapshot_id = await record_snapshot(

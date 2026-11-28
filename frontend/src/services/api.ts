@@ -1,7 +1,7 @@
 import {
-  uploadFileViaSignedUrl,
-  uploadFolderViaSignedUrl,
-  uploadZipViaDirectPost,
+  postWorkspaceFile,
+  postWorkspaceFolder,
+  postWorkspaceZip,
   type UploadOptions,
 } from './upload';
 import {
@@ -125,25 +125,21 @@ export const api = {
         apiUrl(`/entities/${entityId}/workspace/file?path=${encodeURIComponent(path)}`),
         { cache: 'no-store' },
       ),
-    // Uploads route through the signed-URL flow in services/upload.ts
-    // so the browser can send bytes directly to GCS on prod (bypassing
-    // Cloud Run's 32 MB request-body ceiling) while local dev falls
-    // back to the legacy POST endpoints automatically. UploadOptions
-    // plumbs onProgress + signal through to XHR.
+    // Multipart requests expose progress and cancellation through XHR.
     uploadFile: (
       entityId: string,
       path: string,
       file: File,
       opts?: UploadOptions,
-    ) => uploadFileViaSignedUrl(entityId, path, file, opts ?? {}),
+    ) => postWorkspaceFile(entityId, path, file, opts ?? {}),
     uploadFolder: (
       entityId: string,
       files: File[],
       basePath = 'Inbox',
       opts?: UploadOptions,
-    ) => uploadFolderViaSignedUrl(entityId, files, basePath, opts ?? {}),
+    ) => postWorkspaceFolder(entityId, files, basePath, opts ?? {}),
     uploadZip: (entityId: string, zipFile: File, opts?: UploadOptions) =>
-      uploadZipViaDirectPost(entityId, zipFile, opts ?? {}),
+      postWorkspaceZip(entityId, zipFile, opts ?? {}),
     processInbox: (entityId: string) =>
       fetchJson<{ job_id: string }>(
         `/entities/${entityId}/workspace/inbox/process`,
@@ -331,7 +327,7 @@ export const api = {
       body: {
         text: string;
         node_ids: string[];
-        model_profile_id?: string | null;
+
         use_deep_agent?: boolean | null;
         agent_mode?: AgentMode | null;
       },
@@ -380,7 +376,7 @@ export const api = {
       body: {
         node_ids: string[];
         session_id?: string | null;
-        model_profile_id?: string | null;
+
         use_deep_agent?: boolean | null;
         agent_mode?: AgentMode | null;
         industry?: string | null;

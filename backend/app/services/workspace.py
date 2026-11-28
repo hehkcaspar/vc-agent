@@ -6,12 +6,14 @@ Physical storage uses path-independent blob keys; moves/renames are DB-only.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import mimetypes
+import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Optional
+from typing import Any, BinaryIO, Optional
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -55,19 +57,37 @@ def _sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _sanitize_name(name: str) -> str:
-    """Strip dangerous chars from filenames for storage keys."""
-    return name.replace("/", "_").replace("\\", "_").replace("\x00", "")
+def _inspect_stream(source: BinaryIO, validator=None) -> tuple[str, int]:
+    source.seek(0)
+    if validator:
+        content = source.read()
+        ok, error = validator(content)
+        if not ok:
+            raise ValidationError(error)
+        return _sha256(content), len(content)
+
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := source.read(1024 * 1024):
+        digest.update(chunk)
+        size += len(chunk)
+    return digest.hexdigest(), size
+
+
+_SMB_FORBIDDEN = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_SMB_RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", re.IGNORECASE)
+
+
+def _smb_filename(name: str) -> str:
+    filename = _SMB_FORBIDDEN.sub("_", name).rstrip(" .") or "file"
+    if _SMB_RESERVED.fullmatch(filename.partition(".")[0].rstrip()):
+        return "_" + filename
+    return filename
 
 
 def _make_storage_key(entity_id: str, node_id: str, name: str) -> str:
-    """Canonical blob key for a workspace file.
-
-    Stable across the signed-URL upload flow and the direct write path —
-    the upload-init endpoint mints a PUT URL targeting this exact key so
-    the client's bytes land where ``WorkspaceNode.storage_key`` will point.
-    """
-    return f"{entity_id}/workspace/blobs/{node_id}/{_sanitize_name(name)}"
+    """Keep the display name in the DB and use an SMB-safe blob name."""
+    return f"{entity_id}/workspace/blobs/{node_id}/{_smb_filename(name)}"
 
 
 def _suggest_derivative_path(original_path: str) -> str:
@@ -430,7 +450,7 @@ class WorkspaceService:
             name = PurePosixPath(path).name
             parent_id = self._ensure_parents_sync(db, entity_id, path, actor)
             node_id = generate_uuid()
-            storage_key = f"{entity_id}/workspace/blobs/{node_id}/{_sanitize_name(name)}"
+            storage_key = _make_storage_key(entity_id, node_id, name)
 
             self.storage.write_file_sync(storage_key, content)
 
@@ -694,7 +714,7 @@ class WorkspaceService:
             old_content = self.storage.read_file_sync(node.storage_key)
         except Exception:
             return  # can't snapshot what we can't read
-        suffix = PurePosixPath(node.name).suffix
+        suffix = PurePosixPath(_smb_filename(node.name)).suffix
         version_key = (
             f"{entity_id}/workspace/.versions/{node.id}/"
             f"v{node.version}_{utc_now_iso().replace(':', '-')}{suffix}"
@@ -1190,25 +1210,34 @@ class WorkspaceService:
         return list(result.scalars().all())
 
     async def write_file(self, db, entity_id: str, path: str,
-                         content: bytes, mime_type: Optional[str], actor: Actor,
+                         content: bytes | BinaryIO, mime_type: Optional[str], actor: Actor,
                          expected_checksum: Optional[str] = None,
                          metadata: Optional[dict] = None,
                          origin_type: Optional[str] = None) -> WorkspaceNode:
-        """Write bytes to a workspace file (create or overwrite).
-
-        For creates the bytes are persisted via ``self.storage`` and the
-        new ``WorkspaceNode`` is registered via ``register_uploaded_blob``.
-        For overwrites the old blob is snapshotted and replaced in place.
-        """
+        """Create a workspace file or overwrite it with a version snapshot."""
         suffix = PurePosixPath(path).suffix.lower()
         validator = WRITE_VALIDATORS.get(suffix)
-        if validator:
-            ok, err = validator(content)
-            if not ok:
-                raise ValidationError(err)
+        if isinstance(content, bytes):
+            if validator:
+                ok, err = validator(content)
+                if not ok:
+                    raise ValidationError(err)
+            new_checksum, size = _sha256(content), len(content)
+        else:
+            inspection = asyncio.create_task(asyncio.to_thread(_inspect_stream, content, validator))
+            try:
+                new_checksum, size = await asyncio.shield(inspection)
+            except asyncio.CancelledError:
+                await asyncio.gather(inspection, return_exceptions=True)
+                raise
+
+        async def write_blob(storage_key: str) -> None:
+            if isinstance(content, bytes):
+                await self.storage.write_file(storage_key, content)
+            else:
+                await self.storage.write_stream(storage_key, content)
 
         node = await self.get_node_by_path(db, entity_id, path)
-        new_checksum = _sha256(content)
 
         if node:
             if node.node_type != "file":
@@ -1222,13 +1251,12 @@ class WorkspaceService:
 
             # Snapshot old version
             if node.storage_key:
-                old_content = await self.storage.read_file(node.storage_key)
-                v_suffix = PurePosixPath(node.name).suffix
+                v_suffix = PurePosixPath(_smb_filename(node.name)).suffix
                 version_key = (
                     f"{entity_id}/workspace/.versions/{node.id}/"
                     f"v{node.version}_{utc_now_iso().replace(':', '-')}{v_suffix}"
                 )
-                await self.storage.write_file(version_key, old_content)
+                await self.storage.copy_file(node.storage_key, version_key)
                 # Update manifest
                 manifest_key = f"{entity_id}/workspace/.versions/{node.id}/manifest.json"
                 try:
@@ -1246,10 +1274,10 @@ class WorkspaceService:
                 await self.storage.write_file(manifest_key, json.dumps(manifest, indent=2).encode())
 
             old_checksum = node.checksum
-            await self.storage.write_file(node.storage_key, content)
+            await write_blob(node.storage_key)
             node.version += 1
             node.checksum = new_checksum
-            node.size_bytes = len(content)
+            node.size_bytes = size
             node.updated_at = utc_now()
             if mime_type:
                 node.mime_type = mime_type
@@ -1272,51 +1300,9 @@ class WorkspaceService:
                          before_checksum=old_checksum, after_checksum=new_checksum)
             return node
 
-        # CREATE path — persist bytes, then register.
         name = PurePosixPath(path).name
         node_id = generate_uuid()
         storage_key = _make_storage_key(entity_id, node_id, name)
-        await self.storage.write_file(storage_key, content)
-        return await self.register_uploaded_blob(
-            db, entity_id, path,
-            node_id=node_id,
-            storage_key=storage_key,
-            size=len(content),
-            checksum=new_checksum,
-            mime_type=mime_type,
-            actor=actor,
-            metadata=metadata,
-            origin_type=origin_type,
-        )
-
-    async def register_uploaded_blob(
-        self,
-        db,
-        entity_id: str,
-        path: str,
-        *,
-        node_id: str,
-        storage_key: str,
-        size: int,
-        checksum: str,
-        mime_type: Optional[str] = None,
-        actor: Actor,
-        metadata: Optional[dict] = None,
-        origin_type: Optional[str] = None,
-    ) -> WorkspaceNode:
-        """Register a blob that's already in storage as a new WorkspaceNode.
-
-        Caller is responsible for:
-          - Verifying the blob exists at ``storage_key`` with the claimed
-            ``size`` + ``checksum`` (we don't re-read for performance).
-          - Ensuring ``path`` is free (no existing node). This is a CREATE-only
-            path. Callers wanting overwrite semantics should use ``write_file``.
-
-        Used by ``write_file`` itself (after writing bytes) and by the
-        signed-URL upload flow (``POST /workspace/upload-commit``) where the
-        client has already PUT the bytes directly to storage.
-        """
-        name = PurePosixPath(path).name
         parent_id = await self._ensure_parents(db, entity_id, path, actor)
         if not mime_type:
             mime_type = mimetypes.guess_type(name)[0]
@@ -1331,7 +1317,7 @@ class WorkspaceService:
             parent_id=parent_id,
             mime_type=mime_type,
             size_bytes=size,
-            checksum=checksum,
+            checksum=new_checksum,
             storage_key=storage_key,
             version=1,
             origin_type=origin_type or actor.type,
@@ -1340,6 +1326,7 @@ class WorkspaceService:
         )
         db.add(node)
         await db.flush()
+        await write_blob(storage_key)
         self._log_op(
             db,
             entity_id,
@@ -1347,7 +1334,7 @@ class WorkspaceService:
             actor,
             node.id,
             payload={"path": path, "size": size},
-            after_checksum=checksum,
+            after_checksum=new_checksum,
         )
         return node
 

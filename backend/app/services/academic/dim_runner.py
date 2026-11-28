@@ -28,7 +28,7 @@ from .fact_store import (
     last_snapshot_for_source,
 )
 from .file_utils import append_record, latest_record, read_records
-from .llm_client import generate_structured
+from app.services.research_llm import generate_structured
 from .schemas import DimEvalResult, TriageResult
 
 logger = logging.getLogger(__name__)
@@ -257,7 +257,7 @@ async def run_dim_eval(
     if not force_score and has_prior_scored:
         try:
             triage = await generate_structured(
-                model=dim_cfg.triage_model,
+                tier="fast",
                 prompt_parts=[_TRIAGE_PROMPT, fact_ctx, last_ctx, red_ctx],
                 response_schema=TriageResult,
             )
@@ -286,7 +286,6 @@ async def run_dim_eval(
     # ── Scoring ───────────────────────────────────────────────────
     try:
         result = await generate_structured(
-            model=dim_cfg.scoring_model,
             prompt_parts=[prompt, fact_ctx, peer_ctx, last_ctx, red_ctx, gaps_ctx],
             response_schema=DimEvalResult,
         )

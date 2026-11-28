@@ -75,7 +75,7 @@ PRESETS: dict[str, PresetDefinition] = {
         label="Initial Screening v2 (split)",
         description=(
             "Same deliverable as Initial Screening, but Phase 1 splits "
-            "into a lightweight survey agent + six parallel section "
+            "into a lightweight survey agent + five parallel section "
             "agents (team, product, market, competition, round_terms, "
             "coinvestors). Faster via parallelism; stronger failure "
             "isolation per section."
@@ -220,7 +220,7 @@ def render_initial_screening_compose(
 # Initial Screening v2 — survey + per-section renderers
 # ---------------------------------------------------------------------------
 # The v2 flow splits Phase-1 research into a lightweight survey agent that
-# identifies primary source docs, plus six parallel section agents. Each
+# identifies primary source docs, plus five parallel section agents. Each
 # agent has its own tight prompt + budget. Compose + review are unchanged
 # (reused from v1).
 

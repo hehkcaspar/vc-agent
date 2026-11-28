@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import logging
 import os
 import re
@@ -120,20 +120,42 @@ async def lifespan(app: FastAPI):
             )
         return {c for c in needed if c not in present}
 
-    # V2 migration — last_interaction_id on academic_chat_sessions.
-    try:
-        from app.academic_database import academic_engine
-        if "last_interaction_id" in await _missing_columns(
-            academic_engine, "academic_chat_sessions", "last_interaction_id"
-        ):
-            async with academic_engine.begin() as conn:
-                await conn.exec_driver_sql(
-                    "ALTER TABLE academic_chat_sessions "
-                    "ADD COLUMN last_interaction_id TEXT"
-                )
-            logger.info("Added last_interaction_id column to academic_chat_sessions")
-    except Exception:
-        logger.warning("v2 migration (last_interaction_id) failed", exc_info=True)
+    # Gemini chain IDs cannot resume on Azure. Renaming and clearing the
+    # columns in the same transaction keeps later restarts idempotent.
+    async def _migrate_response_chain(engine, table, old_id, old_timestamp=None):
+        columns = {
+            "last_response_id": (old_id, "VARCHAR"),
+            "last_response_at": (old_timestamp, "TIMESTAMP WITH TIME ZONE"),
+        }
+        missing = await _missing_columns(engine, table, *columns)
+        if not missing:
+            return
+        legacy = [old for old, _ in columns.values() if old]
+        absent = await _missing_columns(engine, table, *legacy)
+        async with engine.begin() as conn:
+            for column in sorted(missing):
+                old, column_type = columns[column]
+                if not old or old in absent:
+                    await conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}")
+                else:
+                    await conn.exec_driver_sql(f"ALTER TABLE {table} RENAME COLUMN {old} TO {column}")
+            await conn.exec_driver_sql(
+                f"UPDATE {table} SET last_response_id = NULL, last_response_at = NULL"
+            )
+
+    from app.academic_database import academic_engine
+    from app.database import engine as portfolio_engine
+
+    await _migrate_response_chain(
+        portfolio_engine, "conversation_sessions",
+        "last_gemini_interaction_id", "last_gemini_interaction_at",
+    )
+    await _migrate_response_chain(academic_engine, "academic_chat_sessions", "last_interaction_id")
+
+    for table in ("conversation_messages", "chat_completion_jobs"):
+        if not await _missing_columns(portfolio_engine, table, "model_profile_id"):
+            async with portfolio_engine.begin() as conn:
+                await conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN model_profile_id")
 
     # agent_mode on chat_completion_jobs (react vs deep_agent dispatch).
     try:
@@ -144,7 +166,7 @@ async def lifespan(app: FastAPI):
             async with portfolio_engine.begin() as conn:
                 await conn.exec_driver_sql(
                     "ALTER TABLE chat_completion_jobs "
-                    "ADD COLUMN agent_mode TEXT DEFAULT 'deep_agent'"
+                    "ADD COLUMN agent_mode TEXT DEFAULT 'react'"
                 )
             logger.info("Added agent_mode column to chat_completion_jobs")
     except Exception:
@@ -325,25 +347,27 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.warning("config seeding failed", exc_info=True)
 
-    # Start academic heartbeat scheduler
-    from app.services.academic.heartbeat import HeartbeatScheduler
-    scheduler = HeartbeatScheduler()
-    scheduler_task = asyncio.create_task(scheduler.run())
+    scheduler_tasks: list[asyncio.Task] = []
+    if settings.SCHEDULERS_ENABLED:
+        from app.services.academic.heartbeat import HeartbeatScheduler
+        from app.services.portfolio.news_scheduler import PortfolioNewsScheduler
 
-    # Start portfolio news scheduler (per-entity cadence-driven news_web ticks)
-    from app.services.portfolio.news_scheduler import PortfolioNewsScheduler
-    news_scheduler = PortfolioNewsScheduler()
-    news_scheduler_task = asyncio.create_task(news_scheduler.run())
+        scheduler_tasks = [
+            asyncio.create_task(HeartbeatScheduler().run()),
+            asyncio.create_task(PortfolioNewsScheduler().run()),
+        ]
 
-    yield
-
-    # Shutdown
-    for t in (scheduler_task, news_scheduler_task):
-        t.cancel()
-        try:
-            await t
-        except asyncio.CancelledError:
-            pass
+    try:
+        yield
+    finally:
+        from app.services.job_tasks import stop_tracked_tasks
+        await stop_tracked_tasks("inbox-extraction:")
+        for task in scheduler_tasks:
+            task.cancel()
+        for task in scheduler_tasks:
+            with suppress(asyncio.CancelledError):
+                await task
+        await asyncio.gather(portfolio_engine.dispose(), academic_engine.dispose())
 
 
 app = FastAPI(

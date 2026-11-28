@@ -1,19 +1,4 @@
-/**
- * Upload client — signed-URL flow with direct-POST fallback.
- *
- * Browser uploads bytes directly to the storage backend (GCS on
- * gc-deploy) via a short-lived signed PUT URL issued by
- * POST /workspace/upload-init. This bypasses Cloud Run's 32 MB
- * request-body ceiling and gives us free upload.onprogress events
- * via XHR.
- *
- * On adapters that don't issue signed URLs (local dev's
- * LocalFilesystemAdapter), init responds with use_direct_upload=true
- * and we fall back to the legacy POST /workspace/file endpoint. The
- * caller sees the same Promise<WorkspaceNode> either way.
- */
-
-import { WorkspaceNode } from '../types';
+import type { WorkspaceNode } from '../types';
 import { clearPassword, getPassword, signalAuthRequired } from './auth';
 
 export type ProgressHandler = (loaded: number, total: number) => void;
@@ -23,350 +8,208 @@ export interface UploadOptions {
   signal?: AbortSignal;
 }
 
-interface UploadInitResponse {
-  upload_id: string;
-  storage_key: string;
-  method: 'PUT' | 'POST';
-  upload_url: string | null;
-  upload_headers: Record<string, string>;
-  max_bytes: number;
-  ttl_seconds: number;
-  use_direct_upload: boolean;
+interface UploadSession<T> {
+  id: string;
+  offset: number;
+  chunk_size: number;
+  status: 'receiving' | 'processing' | 'succeeded' | 'failed';
+  result: T | null;
+  error: string | null;
 }
 
-// ── low-level XHR helpers ─────────────────────────────────────────────
-
-interface XhrRequestOptions extends UploadOptions {
-  headers?: Record<string, string>;
+interface FolderResult {
+  uploaded: number;
+  results: unknown[];
 }
 
-// Mirror auth.ts's targetsOurBackend rule. The fetch shim attaches the
-// X-Access-Password header automatically; XHR has no equivalent shim, so
-// xhrSend has to add it itself for any same-origin / direct-API URL.
-const _DIRECT_API_RAW =
-  (import.meta as unknown as { env?: { VITE_API_URL?: string } }).env
-    ?.VITE_API_URL?.trim() ?? '';
-const _useDirectApi = /^https?:\/\//i.test(_DIRECT_API_RAW);
-const _API_ORIGIN = _useDirectApi ? new URL(_DIRECT_API_RAW).origin : '';
-
-function _targetsOurBackend(url: string): boolean {
-  if (url.startsWith('/')) return true;
-  if (typeof window !== 'undefined' && url.startsWith(window.location.origin)) {
-    return true;
-  }
-  if (_useDirectApi && url.startsWith(_API_ORIGIN)) return true;
-  return false;
+interface ZipResult extends FolderResult {
+  base_path: string;
 }
-
-function xhrSend<T>(
-  method: 'PUT' | 'POST',
-  url: string,
-  body: XMLHttpRequestBodyInit | null,
-  opts: XhrRequestOptions & { parseJson?: boolean },
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open(method, url, true);
-
-    // Apply caller-supplied headers first so any explicit X-Access-Password
-    // override (rare) takes precedence over the localStorage default.
-    const sentHeaders = new Set<string>();
-    if (opts.headers) {
-      for (const [k, v] of Object.entries(opts.headers)) {
-        xhr.setRequestHeader(k, v);
-        sentHeaders.add(k.toLowerCase());
-      }
-    }
-    // Attach the shared-password header for our-backend URLs only.
-    // Signed-URL PUTs (GCS / local mint) hit external storage and must
-    // NOT carry our auth header — those rely on the URL's own signature.
-    if (_targetsOurBackend(url) && !sentHeaders.has('x-access-password')) {
-      const pw = getPassword();
-      if (pw) xhr.setRequestHeader('X-Access-Password', pw);
-    }
-
-    if (opts.onProgress) {
-      xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) opts.onProgress!(ev.loaded, ev.total);
-      };
-    }
-
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        if (opts.parseJson) {
-          try {
-            resolve(xhr.responseText ? (JSON.parse(xhr.responseText) as T) : (undefined as unknown as T));
-          } catch (e) {
-            reject(new Error(`Invalid JSON from ${url}: ${String(e)}`));
-          }
-        } else {
-          resolve(undefined as unknown as T);
-        }
-        return;
-      }
-      // 401 from our backend → password is wrong / expired. Match the
-      // fetch shim's behaviour: clear localStorage + signal LoginGate.
-      if (xhr.status === 401 && _targetsOurBackend(url)) {
-        clearPassword();
-        signalAuthRequired();
-      }
-      const snippet = xhr.responseText ? xhr.responseText.slice(0, 300) : xhr.statusText;
-      reject(new Error(`HTTP ${xhr.status}: ${snippet}`));
-    };
-    xhr.onerror = () => reject(new Error('Network error'));
-    xhr.onabort = () => reject(new DOMException('Upload aborted', 'AbortError'));
-
-    if (opts.signal) {
-      if (opts.signal.aborted) {
-        xhr.abort();
-        return;
-      }
-      opts.signal.addEventListener('abort', () => xhr.abort(), { once: true });
-    }
-
-    xhr.send(body);
-  });
-}
-
-export function xhrPut(
-  url: string,
-  file: Blob,
-  opts: XhrRequestOptions = {},
-): Promise<void> {
-  return xhrSend<void>('PUT', url, file, { ...opts, parseJson: false });
-}
-
-export function xhrPostForm<T>(
-  url: string,
-  form: FormData,
-  opts: XhrRequestOptions = {},
-): Promise<T> {
-  // Browsers set multipart Content-Type automatically — don't override.
-  return xhrSend<T>('POST', url, form, { ...opts, parseJson: true });
-}
-
-// ── signed-URL flow ───────────────────────────────────────────────────
 
 const DIRECT_API = import.meta.env.VITE_API_URL?.trim() ?? '';
 const useDirectApi = /^https?:\/\//i.test(DIRECT_API);
 const API_PREFIX = useDirectApi ? DIRECT_API.replace(/\/$/, '') : '/api';
+const MULTIPART_THRESHOLD = 8 * 1024 * 1024;
+const RETRYABLE_HTTP = new Set([0, 408, 429, 500, 502, 503, 504]);
 
-function apiUrl(p: string): string {
-  const q = p.startsWith('/') ? p : `/${p}`;
-  return `${API_PREFIX}${q}`;
+function apiUrl(path: string): string {
+  return API_PREFIX + path;
 }
 
-async function postJson<T>(path: string, body: unknown): Promise<T> {
-  const r = await fetch(apiUrl(path), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(body ?? {}),
-  });
-  if (!r.ok) {
-    const text = await r.text();
-    throw new Error(text || `HTTP ${r.status}`);
+class UploadRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
   }
-  return r.json();
 }
 
-/**
- * Upload a single file via signed URL (falls back to direct POST when
- * the backend reports use_direct_upload=true).
- *
- * Paths must be workspace-absolute (e.g. 'Inbox/foo.pdf').
- */
-export async function uploadFileViaSignedUrl(
-  entityId: string,
-  path: string,
-  file: File,
-  opts: UploadOptions = {},
-): Promise<WorkspaceNode> {
-  const init = await postJson<UploadInitResponse>(
-    `/entities/${entityId}/workspace/upload-init`,
-    {
-      path,
-      size: file.size,
-      mime_type: file.type || undefined,
-    },
-  );
+function uploadRequest<T>(
+  method: string,
+  url: string,
+  body: FormData | Blob | string | null,
+  { onProgress, signal }: UploadOptions,
+  contentType?: string,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload aborted', 'AbortError'));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url);
+    const password = getPassword();
+    if (password) xhr.setRequestHeader('X-Access-Password', password);
+    if (contentType) xhr.setRequestHeader('Content-Type', contentType);
 
-  if (init.use_direct_upload) {
-    return uploadFileViaDirectPost(entityId, path, file, opts);
-  }
-
-  if (!init.upload_url) {
-    throw new Error('upload-init returned no URL and no fallback');
-  }
-
-  await xhrPut(init.upload_url, file, {
-    headers: init.upload_headers,
-    onProgress: opts.onProgress,
-    signal: opts.signal,
-  });
-
-  return postJson<WorkspaceNode>(
-    `/entities/${entityId}/workspace/upload-commit`,
-    {
-      upload_id: init.upload_id,
-      path,
-      mime_type: file.type || undefined,
-    },
-  );
-}
-
-/**
- * Direct-POST fallback: one file → POST /workspace/file?path=.
- * Reports onProgress natively via XHR.
- */
-export async function uploadFileViaDirectPost(
-  entityId: string,
-  path: string,
-  file: File,
-  opts: UploadOptions = {},
-): Promise<WorkspaceNode> {
-  const form = new FormData();
-  form.append('file', file);
-  const url = apiUrl(
-    `/entities/${entityId}/workspace/file?path=${encodeURIComponent(path)}`,
-  );
-  return xhrPostForm<WorkspaceNode>(url, form, {
-    onProgress: opts.onProgress,
-    signal: opts.signal,
+    if (onProgress) {
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(event.loaded, event.total);
+      };
+    }
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(xhr.status === 204 ? undefined as T : JSON.parse(xhr.responseText) as T);
+        } catch {
+          reject(new UploadRequestError(0, 'Invalid upload response'));
+        }
+        return;
+      }
+      if (xhr.status === 401) {
+        clearPassword();
+        signalAuthRequired();
+      }
+      const detail = xhr.responseText.slice(0, 300) || xhr.statusText;
+      reject(new UploadRequestError(xhr.status, 'HTTP ' + xhr.status + ': ' + detail));
+    };
+    xhr.onerror = () => reject(new UploadRequestError(0, 'Network error'));
+    xhr.onabort = () => reject(new DOMException('Upload aborted', 'AbortError'));
+    const abort = () => xhr.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    xhr.onloadend = () => signal?.removeEventListener('abort', abort);
+    xhr.send(body);
   });
 }
 
-/**
- * Folder-mode: multiple files, relative paths preserved via
- * webkitRelativePath. Uses signed URLs per-file when available,
- * else falls back to the legacy batched POST /workspace/upload.
- *
- * Progress is aggregated: each file contributes proportional weight
- * based on its size.
- */
-export async function uploadFolderViaSignedUrl(
-  entityId: string,
-  files: File[],
-  basePath = 'Inbox',
-  opts: UploadOptions = {},
-): Promise<{ uploaded: number; results: unknown[] }> {
-  // Probe with the first file to learn whether the backend wants
-  // signed URLs or direct upload. Keeps the behaviour-check in one
-  // place rather than duplicating the init response parsing.
-  const first = files[0];
-  if (!first) return { uploaded: 0, results: [] };
-
-  const firstRel =
-    (first as File & { webkitRelativePath?: string }).webkitRelativePath ||
-    first.name;
-  const firstPath = `${basePath}/${firstRel}`;
-  const probe = await postJson<UploadInitResponse>(
-    `/entities/${entityId}/workspace/upload-init`,
-    {
-      path: firstPath,
-      size: first.size,
-      mime_type: first.type || undefined,
-    },
-  );
-
-  if (probe.use_direct_upload) {
-    return uploadFolderViaDirectPost(entityId, files, basePath, opts);
-  }
-
-  // Aggregate-progress accounting. Each file's bytes count once toward
-  // a running sum; emit the sum against the total batch size.
-  const total = files.reduce((s, f) => s + f.size, 0);
-  const loaded = new Array<number>(files.length).fill(0);
-  const emit = () => {
-    if (!opts.onProgress) return;
-    const sum = loaded.reduce((s, n) => s + n, 0);
-    opts.onProgress(sum, total);
-  };
-
-  // First file is already init'd; PUT + commit it, then kick the rest.
-  const results: WorkspaceNode[] = [];
-  await xhrPut(probe.upload_url!, first, {
-    headers: probe.upload_headers,
-    onProgress: (l) => {
-      loaded[0] = l;
-      emit();
-    },
-    signal: opts.signal,
-  });
-  const firstNode = await postJson<WorkspaceNode>(
-    `/entities/${entityId}/workspace/upload-commit`,
-    { upload_id: probe.upload_id, path: firstPath, mime_type: first.type || undefined },
-  );
-  results.push(firstNode);
-
-  // Remaining files — sequential to keep the GCS session count bounded.
-  // Parallelisation is a future knob; sequential guarantees clear
-  // progress + ordered error surfacing.
-  for (let i = 1; i < files.length; i++) {
-    const f = files[i];
-    const rel =
-      (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
-    const p = `${basePath}/${rel}`;
+async function retryUpload<T>(request: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
     try {
-      const node = await uploadFileViaSignedUrl(entityId, p, f, {
-        onProgress: (l) => {
-          loaded[i] = l;
-          emit();
-        },
-        signal: opts.signal,
-      });
-      results.push(node);
-    } catch (e) {
-      // Surface per-file errors similar to the server-side direct-POST
-      // path which returns {error, path} entries.
-      results.push({ path: p, error: String(e) } as unknown as WorkspaceNode);
+      return await request();
+    } catch (error) {
+      if (attempt === 2 || !(error instanceof UploadRequestError) || !RETRYABLE_HTTP.has(error.status)) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 650));
     }
   }
-
-  return { uploaded: results.filter((r) => (r as WorkspaceNode).id).length, results };
 }
 
-/**
- * Direct-POST fallback for folder mode — mirrors the old
- * api.workspace.uploadFolder behaviour.
- */
-export async function uploadFolderViaDirectPost(
+async function sendInChunks<T>(
+  base: string, destination: string, file: File, kind: 'file' | 'zip', opts: UploadOptions,
+): Promise<T> {
+  const { onProgress, signal } = opts;
+  const start = await uploadRequest<UploadSession<T>>('POST', base + '/uploads', JSON.stringify({
+    kind, destination, size: file.size, mime_type: file.type || null,
+  }), { signal }, 'application/json');
+  const sessionUrl = base + '/uploads/' + encodeURIComponent(start.id);
+  try {
+    let offset = start.offset;
+    while (offset < file.size) {
+      const chunk = file.slice(offset, offset + start.chunk_size);
+      const sent = await retryUpload(() => uploadRequest<UploadSession<T>>(
+        'PUT', sessionUrl + '/chunks?offset=' + offset, chunk, {
+          signal,
+          onProgress: loaded => onProgress?.(Math.min(offset + loaded, file.size), file.size),
+        }, 'application/octet-stream',
+      ));
+      const expectedOffset = offset + chunk.size;
+      if (sent.offset !== expectedOffset) throw new Error('Unexpected workspace upload offset');
+      offset = sent.offset;
+      onProgress?.(offset, file.size);
+    }
+
+    let status = await retryUpload(() => uploadRequest<UploadSession<T>>(
+      'POST', sessionUrl + '/complete', null, { signal },
+    ));
+    while (status.status === 'processing') {
+      await new Promise(resolve => setTimeout(resolve, 700));
+      status = await retryUpload(() => uploadRequest<UploadSession<T>>('GET', sessionUrl, null, { signal }));
+    }
+    if (status.status !== 'succeeded' || status.result === null) {
+      throw new Error(status.error || 'Could not finalize workspace upload');
+    }
+    return status.result;
+  } catch (error) {
+    // A background save already in progress completes independently. The
+    // endpoint only cancels a session that has not started publishing.
+    void uploadRequest('DELETE', sessionUrl, null, {}).catch(() => undefined);
+    throw error;
+  }
+}
+
+export function postWorkspaceFile(
+  entityId: string,
+  path: string,
+  file: File,
+  opts: UploadOptions = {},
+): Promise<WorkspaceNode> {
+  const url = apiUrl('/entities/' + entityId + '/workspace');
+  if (file.size >= MULTIPART_THRESHOLD) {
+    return sendInChunks(url, path, file, 'file', opts);
+  }
+  const form = new FormData();
+  form.append('file', file);
+  return uploadRequest('POST', url + '/file?path=' + encodeURIComponent(path), form, opts);
+}
+
+export async function postWorkspaceFolder(
   entityId: string,
   files: File[],
   basePath = 'Inbox',
   opts: UploadOptions = {},
-): Promise<{ uploaded: number; results: unknown[] }> {
+): Promise<FolderResult> {
+  if (!files.length) return { uploaded: 0, results: [] };
+  const total = files.reduce((size, file) => size + file.size, 0);
+  if (total >= MULTIPART_THRESHOLD) {
+    let completed = 0;
+    let uploaded = 0;
+    const results = [];
+    for (const file of files) {
+      const relative = file.webkitRelativePath || file.name;
+      const path = basePath ? basePath + '/' + relative : relative;
+      try {
+        const node = await postWorkspaceFile(entityId, path, file, {
+          signal: opts.signal,
+          onProgress: loaded => opts.onProgress?.(Math.min(completed + loaded, total), total),
+        });
+        results.push({ id: node.id, path: node.path, size: node.size_bytes });
+        uploaded++;
+      } catch (error) {
+        if (opts.signal?.aborted) throw error;
+        results.push({ path, error: error instanceof Error ? error.message : String(error) });
+      }
+      completed += file.size;
+      opts.onProgress?.(completed, total);
+    }
+    return { uploaded, results };
+  }
   const form = new FormData();
-  files.forEach((f) => {
-    const rel =
-      (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
-    form.append('files', f, rel);
-  });
-  const url = apiUrl(
-    `/entities/${entityId}/workspace/upload?base_path=${encodeURIComponent(basePath)}`,
-  );
-  return xhrPostForm<{ uploaded: number; results: unknown[] }>(url, form, {
-    onProgress: opts.onProgress,
-    signal: opts.signal,
-  });
+  for (const file of files) {
+    form.append('files', file, file.webkitRelativePath || file.name);
+  }
+  const url = apiUrl('/entities/' + entityId + '/workspace/upload?base_path=' + encodeURIComponent(basePath));
+  return uploadRequest('POST', url, form, opts);
 }
 
-/**
- * Zip-mode upload. v1: always direct-POST through the existing
- * /workspace/upload-zip endpoint (unpack happens server-side). Signed-
- * URL zip is a follow-up because the backend would need a dedicated
- * commit endpoint that triggers unpack from a GCS-staged zip.
- */
-export async function uploadZipViaDirectPost(
+export function postWorkspaceZip(
   entityId: string,
   zipFile: File,
   opts: UploadOptions = {},
-): Promise<{ uploaded: number; base_path: string; results: unknown[] }> {
+): Promise<ZipResult> {
+  const url = apiUrl('/entities/' + entityId + '/workspace');
+  if (zipFile.size >= MULTIPART_THRESHOLD) {
+    return sendInChunks(url, zipFile.name, zipFile, 'zip', opts);
+  }
   const form = new FormData();
   form.append('file', zipFile);
-  const url = apiUrl(`/entities/${entityId}/workspace/upload-zip`);
-  return xhrPostForm<{ uploaded: number; base_path: string; results: unknown[] }>(
-    url,
-    form,
-    { onProgress: opts.onProgress, signal: opts.signal },
-  );
+  return uploadRequest('POST', url + '/upload-zip', form, opts);
 }

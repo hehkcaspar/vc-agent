@@ -1121,7 +1121,7 @@ async def compare_scholars(scholar_id: str, other_id: str):
 
 @router.post("/digest/generate")
 async def generate_digest(background_tasks: BackgroundTasks):
-    """Generate a portfolio digest via direct Gemini call."""
+    """Generate a portfolio digest via Azure OpenAI."""
     background_tasks.add_task(run_digest_generation)
     return {"ok": True, "status": "generating"}
 

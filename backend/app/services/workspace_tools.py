@@ -94,7 +94,6 @@ def build_workspace_tools(
     run_id: Optional[str],
     workspace_service: WorkspaceService,
     on_status: Optional[Callable[[str], None]] = None,
-    model_profile_id: Optional[str] = None,
     preset_id: Optional[str] = None,
 ) -> list:
     from langchain_core.tools import tool
@@ -157,24 +156,22 @@ def build_workspace_tools(
             # PDF handling
             if mime == "application/pdf":
                 from app.services.document_text import compress_pdf, extract_pdf_text
-                # Gemini: compress and send native binary (preserves layout, tables, OCR)
-                if model_profile_id != "kimi_moonshot":
-                    pdf_bytes = compress_pdf(raw, target_bytes=settings.CHAT_MAX_ATTACHMENT_BYTES)
-                    if pdf_bytes is None and len(raw) <= settings.CHAT_MAX_ATTACHMENT_BYTES:
-                        pdf_bytes = raw  # gs unavailable but file fits
-                    if pdf_bytes is not None:
-                        import base64 as _b64
-                        return [
-                            {"type": "text", "text": _json({
-                                "ok": True, "path": path, "checksum": node.checksum,
-                                "mime_type": mime, "size_bytes": len(raw),
-                                "note": "PDF attached as native binary below.",
-                            })},
-                            {"type": "file",
-                             "mime_type": "application/pdf",
-                             "base64": _b64.b64encode(pdf_bytes).decode()},
-                        ]
-                # Kimi or compression failed: text extraction fallback
+                pdf_bytes = compress_pdf(raw, target_bytes=settings.CHAT_MAX_ATTACHMENT_BYTES)
+                if pdf_bytes is None and len(raw) <= settings.CHAT_MAX_ATTACHMENT_BYTES:
+                    pdf_bytes = raw  # gs unavailable but file fits
+                if pdf_bytes is not None:
+                    import base64 as _b64
+                    return [
+                        {"type": "text", "text": _json({
+                            "ok": True, "path": path, "checksum": node.checksum,
+                            "mime_type": mime, "size_bytes": len(raw),
+                            "note": "PDF attached as native binary below.",
+                        })},
+                        {"type": "file",
+                         "filename": node.name,
+                         "mime_type": "application/pdf",
+                         "base64": _b64.b64encode(pdf_bytes).decode()},
+                    ]
                 try:
                     text = extract_pdf_text(raw, max_chars=120_000)
                     return _json({
@@ -184,8 +181,8 @@ def build_workspace_tools(
                 except Exception as e:
                     return _json({"ok": False, "error": f"PDF extraction failed: {e}"})
 
-            # Image handling — send native binary to Gemini (OCR, visual understanding)
-            if mime.startswith("image/") and model_profile_id != "kimi_moonshot":
+            # Send a native image input to Responses.
+            if mime in {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}:
                 if len(raw) > settings.CHAT_MAX_ATTACHMENT_BYTES:
                     return _json({
                         "ok": False, "error": f"Image too large ({len(raw)} bytes).",
@@ -197,10 +194,13 @@ def build_workspace_tools(
                         "mime_type": mime, "size_bytes": len(raw),
                         "note": "Image attached as native binary below.",
                     })},
-                    {"type": "file",
+                    {"type": "image",
                      "mime_type": "image/jpeg" if mime == "image/jpg" else mime,
                      "base64": _b64.b64encode(raw).decode()},
                 ]
+
+            if mime.startswith(("video/", "image/", "audio/")):
+                return _json({"ok": False, "error": f"Unsupported agent attachment type: {mime}."})
 
             # Office extraction
             from app.services.office_extractors import extract_office_text

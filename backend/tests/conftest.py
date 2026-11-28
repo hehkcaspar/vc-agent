@@ -31,7 +31,6 @@ os.environ["ACADEMIC_DATABASE_URL"] = f"sqlite+aiosqlite:///{_TEST_ACADEMIC_DB}"
 os.environ["ACADEMIC_SCHOLARS_DIR"] = _TEST_SCHOLARS_DIR
 os.environ["ACADEMIC_CONFIG_DIR"] = _TEST_CONFIG_DIR
 os.environ["DATA_ROOT"] = _TEST_DATA_ROOT
-os.environ.setdefault("GEMINI_API_KEY", "test-key-for-mock")
 os.environ.setdefault("LANGSMITH_TRACING", "false")
 
 os.makedirs(_TEST_SCHOLARS_DIR, exist_ok=True)
@@ -45,7 +44,7 @@ collect_ignore = [
     "test_academic_e2e.py",
     "test_academic_feifei.py",
     "test_academic_randomized.py",
-    "test_chat_e2e_llm.py",  # gated on RUN_E2E_LLM=1, real Gemini
+    "test_three_paths_e2e.py",  # standalone runner supplies a TestResult to each scenario
 ]
 
 # ── Step 3: per-test DB reset ────────────────────────────────────────

@@ -58,6 +58,23 @@ async def cancel_tracked_task(key: str, *, timeout: float = 1.0) -> bool:
     return True
 
 
+async def stop_tracked_tasks(prefix: str) -> None:
+    """Let in-flight transactions finish, then cancel work still running."""
+    tasks = [
+        task for key, task in _running_tasks.items()
+        if key.startswith(prefix) and task.get_loop() is asyncio.get_running_loop()
+        and not task.done()
+    ]
+    if not tasks:
+        return
+    # A task completing a database transaction can finish without the
+    # cancellation-driven cleanup running after lifespan shutdown.
+    _, pending = await asyncio.wait(tasks, timeout=1.0)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def mark_job_cancelled(
     session_factory: async_sessionmaker[Any],
     model: Type[Any],

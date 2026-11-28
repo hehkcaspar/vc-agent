@@ -2,21 +2,20 @@
 
 import json
 import mimetypes
+import posixpath
+import zipfile
 from pathlib import PurePosixPath
-from typing import Any, List, Optional
+from typing import Any, BinaryIO, List, Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request, UploadFile, File
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
-from app.models import Entity, WorkspaceNode, generate_uuid
+from app.database import AsyncSessionLocal, get_db
+from app.models import Entity, WorkspaceNode
 from app.schemas import (
-    UploadCommitRequest,
-    UploadInitRequest,
-    UploadInitResponse,
     WorkspaceAnnotateRequest,
     WorkspaceCopyRequest,
     WorkspaceMoveRequest,
@@ -31,6 +30,7 @@ from app.schemas import (
 )
 from app.config import settings
 from app.services.storage import storage
+from app.services import workspace_uploads
 from app.services.workspace import (
     Actor,
     ConflictError,
@@ -38,12 +38,13 @@ from app.services.workspace import (
     ProtectedFileError,
     ValidationError,
     WorkspaceError,
-    _make_storage_key,
-    _sanitize_name,
     workspace_service,
 )
 
-router = APIRouter(prefix="/entities/{entity_id}/workspace", tags=["workspace"])
+router = APIRouter(
+    prefix="/entities/{entity_id}/workspace", tags=["workspace"],
+    lifespan=workspace_uploads.upload_lifespan,
+)
 
 
 async def _require_entity(db: AsyncSession, entity_id: str) -> Entity:
@@ -290,6 +291,97 @@ async def update_file_content(
         return updated
 
 
+def _upload_path(path: str) -> str:
+    path = path.strip("/")
+    if not path or any(segment in {"", ".", ".."} for segment in path.split("/")):
+        raise HTTPException(status_code=400, detail="Invalid workspace upload path")
+    return path
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    limit = settings.WORKSPACE_MAX_FILE_BYTES
+    if file.size is None or file.size <= limit:
+        content = await file.read() if file.size is not None else await file.read(limit + 1)
+        if len(content) <= limit:
+            return content
+    raise HTTPException(status_code=413, detail=f"File exceeds the {limit}-byte upload limit")
+
+
+class StartUpload(BaseModel):
+    kind: Literal["file", "zip"]
+    destination: str = Field(min_length=1, max_length=2048)
+    size: int = Field(ge=0)
+    mime_type: str | None = Field(default=None, max_length=255)
+
+
+@router.post("/uploads", status_code=201)
+async def start_workspace_upload(
+    entity_id: str, body: StartUpload, db: AsyncSession = Depends(get_db),
+):
+    await _require_entity(db, entity_id)
+    is_zip = body.kind == "zip"
+    limit = settings.WORKSPACE_MAX_ZIP_BYTES if is_zip else settings.WORKSPACE_MAX_FILE_BYTES
+    if body.size > limit:
+        raise HTTPException(413, f"Workspace upload exceeds the {limit}-byte limit")
+    name = body.destination if is_zip else _upload_path(body.destination)
+    return workspace_uploads.create_upload(entity_id, name, is_zip, body.mime_type, body.size).view()
+
+
+@router.put("/uploads/{upload_id}/chunks")
+async def upload_workspace_chunk(
+    entity_id: str, upload_id: str, request: Request, offset: int = Query(ge=0),
+):
+    workspace_uploads.get_upload(entity_id, upload_id)
+    data = bytearray()
+    async for part in request.stream():
+        if len(data) + len(part) > workspace_uploads.CHUNK_BYTES:
+            raise HTTPException(413, "Workspace upload chunk is too large")
+        data.extend(part)
+    upload = workspace_uploads.get_upload(entity_id, upload_id)
+    workspace_uploads.append_chunk(upload, offset, data)
+    return upload.view()
+
+
+@router.post("/uploads/{upload_id}/complete", status_code=202)
+async def complete_workspace_upload(entity_id: str, upload_id: str):
+    upload = workspace_uploads.get_upload(entity_id, upload_id)
+    workspace_uploads.finish_upload(upload, _publish_workspace_upload)
+    return upload.view()
+
+
+@router.get("/uploads/{upload_id}")
+async def get_workspace_upload(entity_id: str, upload_id: str):
+    return workspace_uploads.get_upload(entity_id, upload_id).view()
+
+
+@router.delete("/uploads/{upload_id}", status_code=204)
+async def cancel_workspace_upload(entity_id: str, upload_id: str):
+    workspace_uploads.cancel_upload(workspace_uploads.get_upload(entity_id, upload_id))
+
+
+async def _publish_workspace_upload(upload: workspace_uploads.Upload) -> dict:
+    async with AsyncSessionLocal() as db:
+        # Hold a row lock until commit so two background uploads for this
+        # entity cannot create the same node or version.
+        entity = await db.scalar(
+            select(Entity.id).where(Entity.id == upload.entity_id).with_for_update()
+        )
+        if entity is None:
+            raise HTTPException(404, "Entity not found")
+        if upload.zip_archive:
+            return await _unpack_workspace_zip(db, upload.entity_id, upload.destination, upload.file)
+        try:
+            node = await workspace_service.write_file(
+                db, upload.entity_id, upload.destination, upload.file, upload.mime_type,
+                Actor(type="user"), origin_type="upload",
+            )
+        except WorkspaceError as exc:
+            _handle_ws_error(exc)
+        await db.commit()
+        await db.refresh(node)
+        return WorkspaceNodeResponse.model_validate(node).model_dump(mode="json")
+
+
 @router.post("/file", response_model=WorkspaceNodeResponse)
 async def upload_file(
     entity_id: str,
@@ -298,7 +390,8 @@ async def upload_file(
     db: AsyncSession = Depends(get_db),
 ):
     await _require_entity(db, entity_id)
-    content = await file.read()
+    path = _upload_path(path)
+    content = await _read_upload(file)
     mime = file.content_type or mimetypes.guess_type(file.filename or path)[0]
     actor = Actor(type="user")
     try:
@@ -326,166 +419,19 @@ async def upload_folder(
         # Browser folder uploads put relative path in filename
         rel = f.filename or "untitled"
         full_path = f"{base_path}/{rel}" if base_path else rel
-        content = await f.read()
         mime = f.content_type or mimetypes.guess_type(rel)[0]
         try:
+            full_path = _upload_path(full_path)
+            content = await _read_upload(f)
             node = await workspace_service.write_file(db, entity_id, full_path, content, mime, actor)
             node.origin_type = "upload"
             created.append({"id": node.id, "path": node.path, "size": len(content)})
+        except HTTPException as e:
+            created.append({"path": full_path, "error": e.detail})
         except WorkspaceError as e:
             created.append({"path": full_path, "error": str(e)})
     await db.commit()
     return {"uploaded": len([c for c in created if "id" in c]), "results": created}
-
-
-# ── Signed-URL upload flow ────────────────────────────────────────────
-#
-# init: client declares what it wants to upload; backend returns a plan
-#       (signed PUT URL on prod, use_direct_upload=True on local dev).
-# PUT:  client sends bytes directly to the storage URL (or falls back to
-#       POST /workspace/file when use_direct_upload is True).
-# commit: client hands back the upload_id; backend verifies the blob
-#       landed + registers the WorkspaceNode.
-#
-# Rationale: Cloud Run's HTTP/1 request-body ceiling is 32 MB hard. For
-# deck-sized PDFs / large zips we need the browser to upload directly
-# to GCS and bypass Cloud Run for the file bytes. See
-# backend/app/services/storage.py::GcsSignedUrlAdapter.
-
-
-def _canonical_upload_path(path: str) -> str:
-    """Normalise a caller-supplied path. Trims, forbids traversal."""
-    p = (path or "").strip().strip("/")
-    if not p:
-        raise HTTPException(status_code=400, detail="path is required")
-    if ".." in p.split("/"):
-        raise HTTPException(status_code=400, detail="path may not contain '..' segments")
-    return p
-
-
-@router.post("/upload-init", response_model=UploadInitResponse)
-async def upload_init(
-    entity_id: str,
-    body: UploadInitRequest,
-    db: AsyncSession = Depends(get_db),
-) -> UploadInitResponse:
-    """Issue an upload plan for a new file.
-
-    Pure advisory — doesn't mutate the DB. Overwrite is out of scope for
-    v1 of this flow: if a node already exists at ``path`` we force the
-    client to fall back to the legacy direct-POST path so versioning +
-    provenance logic in ``write_file`` stays authoritative.
-    """
-    await _require_entity(db, entity_id)
-    path = _canonical_upload_path(body.path)
-
-    # Overwrite guard — signed URLs can't snapshot the old version before
-    # the PUT lands. Send the client back to the direct-POST path.
-    existing = await workspace_service.get_node_by_path(db, entity_id, path)
-    if existing is not None and existing.node_type == "file":
-        return UploadInitResponse(
-            upload_id=generate_uuid(),  # unused in direct path
-            storage_key="",
-            method="POST",
-            upload_url=None,
-            max_bytes=settings.WORKSPACE_MAX_FILE_BYTES,
-            ttl_seconds=0,
-            use_direct_upload=True,
-        )
-
-    if body.size > settings.WORKSPACE_MAX_FILE_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=(
-                f"File exceeds workspace limit "
-                f"({body.size} > {settings.WORKSPACE_MAX_FILE_BYTES} bytes)"
-            ),
-        )
-
-    node_id = generate_uuid()
-    name = path.rsplit("/", 1)[-1]
-    storage_key = _make_storage_key(entity_id, node_id, name)
-
-    plan = storage.mint_upload(
-        storage_key,
-        content_type=body.mime_type,
-        size=body.size,
-    )
-
-    return UploadInitResponse(
-        upload_id=node_id,
-        storage_key=plan.storage_key,
-        method=plan.method,
-        upload_url=plan.url,
-        upload_headers=plan.headers,
-        max_bytes=plan.max_bytes,
-        ttl_seconds=plan.ttl_seconds,
-        use_direct_upload=plan.use_direct_upload,
-    )
-
-
-@router.post("/upload-commit", response_model=WorkspaceNodeResponse)
-async def upload_commit(
-    entity_id: str,
-    body: UploadCommitRequest,
-    db: AsyncSession = Depends(get_db),
-) -> WorkspaceNodeResponse:
-    """Register a blob that the client has already uploaded.
-
-    Verifies the blob exists at the canonical storage_key, reads its
-    size + sha256, and calls ``register_uploaded_blob`` to create the
-    ``WorkspaceNode``. If the client skipped init (or hit
-    ``use_direct_upload=True``), this endpoint is not called — the
-    legacy ``POST /workspace/file`` handles the whole round-trip.
-    """
-    await _require_entity(db, entity_id)
-    path = _canonical_upload_path(body.path)
-
-    existing = await workspace_service.get_node_by_path(db, entity_id, path)
-    if existing is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"A node already exists at '{path}'. Use the overwrite endpoint "
-                f"(POST /workspace/file) to replace existing files."
-            ),
-        )
-
-    name = path.rsplit("/", 1)[-1]
-    storage_key = _make_storage_key(entity_id, body.upload_id, name)
-
-    try:
-        size, checksum = await storage.finalize_upload(storage_key)
-    except FileNotFoundError:
-        raise HTTPException(
-            status_code=404,
-            detail=(
-                f"No uploaded blob found for upload_id={body.upload_id}. "
-                f"Complete the PUT against the signed URL first."
-            ),
-        )
-
-    mime = body.mime_type or mimetypes.guess_type(name)[0]
-    actor = Actor(type="user")
-    try:
-        node = await workspace_service.register_uploaded_blob(
-            db,
-            entity_id,
-            path,
-            node_id=body.upload_id,
-            storage_key=storage_key,
-            size=size,
-            checksum=checksum,
-            mime_type=mime,
-            actor=actor,
-            metadata=body.metadata,
-            origin_type="upload",
-        )
-        await db.commit()
-        await db.refresh(node)
-        return node
-    except WorkspaceError as e:
-        _handle_ws_error(e)
 
 
 @router.post("/folder", response_model=WorkspaceNodeResponse)
@@ -897,7 +843,7 @@ async def start_metadata_preprocess(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    """Enqueue Gemini metadata extraction for a workspace node."""
+    """Enqueue metadata extraction for a workspace node."""
     await _require_entity(db, entity_id)
     node = await workspace_service.get_node_by_id(db, entity_id, node_id)
     if not node:
@@ -979,92 +925,63 @@ async def upload_zip(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
 ):
-    """Upload a zip; unpack into Inbox/<zip-basename>/<tree>.
-
-    Guards: WORKSPACE_MAX_ZIP_BYTES on total zip; WORKSPACE_MAX_FILE_BYTES per
-    entry; rejects zip-slip (entries whose resolved path escapes the base dir).
-    """
-    import io
-    import os
-    import zipfile
-    from pathlib import PurePosixPath
-
+    """Upload a ZIP and unpack into Inbox/<zip-basename>/<tree>."""
     await _require_entity(db, entity_id)
-    raw = await file.read()
-    if len(raw) > settings.WORKSPACE_MAX_ZIP_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"Zip exceeds {settings.WORKSPACE_MAX_ZIP_BYTES} bytes",
-        )
+    if file.size is not None and file.size > settings.WORKSPACE_MAX_ZIP_BYTES:
+        raise HTTPException(413, f"Zip exceeds {settings.WORKSPACE_MAX_ZIP_BYTES} bytes")
+    return await _unpack_workspace_zip(db, entity_id, file.filename or "uploaded.zip", file.file)
 
+
+async def _unpack_workspace_zip(
+    db: AsyncSession, entity_id: str, filename: str, source: BinaryIO,
+) -> dict:
     try:
-        zf = zipfile.ZipFile(io.BytesIO(raw))
-    except zipfile.BadZipFile as e:
-        raise HTTPException(status_code=400, detail=f"Invalid zip: {e}")
+        archive = zipfile.ZipFile(source)
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(400, "Invalid zip archive") from exc
 
-    # Pre-pass: validate every entry path and gather normalized names.
-    entries: list[tuple[zipfile.ZipInfo, str]] = []
-    for info in zf.infolist():
-        if info.is_dir():
-            continue
-        normalized = os.path.normpath(info.filename).replace("\\", "/")
-        if normalized.startswith("/") or normalized.startswith("..") or "/../" in normalized:
-            raise HTTPException(status_code=400, detail=f"Unsafe path in zip: {info.filename}")
-        if info.file_size > settings.WORKSPACE_MAX_FILE_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Zip entry exceeds per-file limit: {info.filename}",
-            )
-        entries.append((info, normalized))
+    with archive:
+        entries: list[tuple[zipfile.ZipInfo, str]] = []
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            normalized = posixpath.normpath(info.filename.replace("\\", "/"))
+            if normalized.startswith("/") or ".." in normalized.split("/"):
+                raise HTTPException(400, "Unsafe path in zip archive")
+            normalized = _upload_path(normalized)
+            if info.file_size > settings.WORKSPACE_MAX_FILE_BYTES:
+                raise HTTPException(413, "Zip entry exceeds the workspace per-file limit")
+            entries.append((info, normalized))
 
-    # Derive base name. If every entry shares a single root directory, use it
-    # verbatim (no double-nesting). Otherwise wrap entries under the zip filename.
-    fname = file.filename or "uploaded.zip"
-    fallback_name = os.path.basename(fname)
-    if fallback_name.lower().endswith(".zip"):
-        fallback_name = fallback_name[:-4]
-    fallback_name = fallback_name.strip() or "uploaded"
-
-    common_root: Optional[str] = None
-    if entries:
-        first_root = entries[0][1].split("/", 1)[0] if "/" in entries[0][1] else None
-        if first_root and all(
-            "/" in n and n.split("/", 1)[0] == first_root for _, n in entries
-        ):
-            common_root = first_root
-
-    if common_root:
-        base_path = f"Inbox/{common_root}"
-        strip_prefix = common_root + "/"
-    else:
-        base_path = f"Inbox/{fallback_name}"
-        strip_prefix = ""
-
-    actor = Actor(type="user")
-    created = []
-    for info, normalized in entries:
-        rel = normalized[len(strip_prefix):] if strip_prefix else normalized
-        if not rel:
-            continue
-        full_path = f"{base_path}/{rel}"
-        try:
-            entry_bytes = zf.read(info)
-        except Exception as e:
-            created.append({"path": full_path, "error": f"read: {e}"})
-            continue
-        mime = mimetypes.guess_type(normalized)[0]
-        try:
-            node = await workspace_service.write_file(
-                db, entity_id, full_path, entry_bytes, mime, actor,
-            )
-            node.origin_type = "upload"
-            created.append({"id": node.id, "path": node.path, "size": len(entry_bytes)})
-        except WorkspaceError as e:
-            created.append({"path": full_path, "error": str(e)})
+        # Preserve the original nesting convention when every file has a common root.
+        fallback_name = PurePosixPath(filename.replace("\\", "/")).name
+        if fallback_name.lower().endswith(".zip"):
+            fallback_name = fallback_name[:-4]
+        fallback_name = fallback_name.strip() or "uploaded"
+        shared_root = entries[0][1].partition("/")[0] if entries and "/" in entries[0][1] else ""
+        if not shared_root or not all(name.startswith(f"{shared_root}/") for _, name in entries):
+            shared_root = ""
+        base_path = _upload_path(f"Inbox/{shared_root or fallback_name}")
+        prefix = f"{shared_root}/" if shared_root else ""
+        actor = Actor(type="user")
+        created = []
+        for info, name in entries:
+            path = f"{base_path}/{name.removeprefix(prefix)}"
+            try:
+                with archive.open(info) as content:
+                    node = await workspace_service.write_file(
+                        db, entity_id, path, content, mimetypes.guess_type(name)[0],
+                        actor, origin_type="upload",
+                    )
+                created.append({"id": node.id, "path": node.path, "size": node.size_bytes})
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as exc:
+                created.append({"path": path, "error": f"Could not read ZIP entry: {type(exc).__name__}"})
+            except WorkspaceError as exc:
+                created.append({"path": path, "error": str(exc)})
 
     await db.commit()
     return {
-        "uploaded": len([c for c in created if "id" in c]),
+        "uploaded": sum("id" in result for result in created),
         "base_path": base_path,
         "results": created,
     }

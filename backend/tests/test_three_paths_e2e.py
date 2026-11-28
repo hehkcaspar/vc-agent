@@ -91,19 +91,8 @@ async def one_shot_msg(
     text: str,
     node_ids: list[str] | None = None,
 ) -> dict:
-    """Send a one-shot message. Returns the response dict."""
-    body = {
-        "text": text,
-        "node_ids": node_ids or [],
-        "agent_mode": "one_shot",
-    }
-    r = await client.post(
-        f"/entities/{entity_id}/chat/sessions/{session_id}/messages",
-        json=body,
-        timeout=httpx.Timeout(120.0),
-    )
-    r.raise_for_status()
-    return r.json()
+    """Send a one-shot message and wait for the result."""
+    return await agent_msg(client, entity_id, session_id, text, node_ids, mode="one_shot")
 
 
 async def agent_msg(
@@ -114,7 +103,7 @@ async def agent_msg(
     node_ids: list[str] | None = None,
     mode: str = "react",
 ) -> dict:
-    """Send an agent message, poll until done. Returns final job status."""
+    """Send a chat message and poll until the job finishes."""
     body = {
         "text": text,
         "node_ids": node_ids or [],
@@ -125,17 +114,7 @@ async def agent_msg(
         json=body,
     )
     r.raise_for_status()
-    data = r.json()
-
-    # One-shot responses return directly (200)
-    if "assistant_message" in data:
-        return data
-
-    # Agent responses return 202 with job_id
-    job_id = data.get("job_id")
-    if not job_id:
-        return data
-
+    job_id = r.json()["job_id"]
     return await poll_job(client, entity_id, session_id, job_id)
 
 

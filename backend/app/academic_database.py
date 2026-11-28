@@ -19,7 +19,7 @@ from app.config import settings
 AcademicBase = declarative_base()
 
 academic_engine = create_async_engine(
-    settings.ACADEMIC_DATABASE_URL,
+    settings.academic_database_url_async,
     echo=False,
     future=True,
 )

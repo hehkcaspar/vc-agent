@@ -156,42 +156,6 @@ class WorkspaceCopyRequest(BaseModel):
     to_path: str
 
 
-# ============== Direct-to-storage upload (signed URL flow) ==============
-
-
-class UploadInitRequest(BaseModel):
-    """Client calls this before uploading a file.
-
-    The backend issues a plan (signed PUT URL on prod / use_direct_upload
-    flag on local dev) pointing at the canonical ``storage_key``. The
-    client then PUTs the bytes directly and follows up with
-    ``upload-commit`` to register the ``WorkspaceNode``.
-    """
-
-    path: str = Field(..., description="Target workspace path, e.g. 'Inbox/deck.pdf'")
-    size: int = Field(..., ge=0, description="Expected file size in bytes (verified on commit)")
-    mime_type: Optional[str] = None
-    metadata: Optional[dict] = None
-
-
-class UploadInitResponse(BaseModel):
-    upload_id: str
-    storage_key: str
-    method: Literal["PUT", "POST"] = "PUT"
-    upload_url: Optional[str] = None
-    upload_headers: dict[str, str] = Field(default_factory=dict)
-    max_bytes: int
-    ttl_seconds: int
-    use_direct_upload: bool = False
-
-
-class UploadCommitRequest(BaseModel):
-    upload_id: str
-    path: str
-    mime_type: Optional[str] = None
-    metadata: Optional[dict] = None
-
-
 # ============== Metadata pre-process (in-memory jobs) ==============
 
 
@@ -326,7 +290,7 @@ class ChatSessionResponse(BaseModel):
     title: Optional[str]
     created_at: datetime
     updated_at: datetime
-    has_gemini_chain: bool = False
+    has_chain: bool = False
 
     class Config:
         from_attributes = True
@@ -337,7 +301,6 @@ class ChatMessageResponse(BaseModel):
     session_id: str
     role: str
     content: str
-    model_profile_id: Optional[str] = None
     node_ids_json: Optional[str] = None
     created_at: datetime
 
@@ -354,23 +317,15 @@ class ChatSessionDetailResponse(BaseModel):
 class ChatMessageCreate(BaseModel):
     text: str
     node_ids: List[str] = Field(default_factory=list)
-    model_profile_id: Optional[str] = None
-    # When set, overrides server CHAT_USE_DEEP_AGENT for this message only.
+    # Legacy API clients can request the workspace agent with this flag.
     use_deep_agent: Optional[bool] = None
-    # Tri-state mode: "one_shot" | "react" | "deep_agent". Takes precedence
+    # Takes precedence
     # over use_deep_agent when set.
-    agent_mode: Optional[Literal["one_shot", "react", "deep_agent"]] = None
-
-
-class ChatMessageResult(BaseModel):
-    assistant_message: ChatMessageResponse
-    warnings: List[str] = Field(default_factory=list)
-    run_id: Optional[str] = None
-    tool_trace: Optional[dict] = None
+    agent_mode: Optional[Literal["one_shot", "react"]] = None
 
 
 class ChatMessageJobAccepted(BaseModel):
-    """Deep-agent message accepted; poll GET .../jobs/{job_id} until status is terminal."""
+    """Chat message accepted; poll GET .../jobs/{job_id} until status is terminal."""
 
     job_id: str
     user_message: ChatMessageResponse
@@ -399,9 +354,8 @@ class PresetInfoResponse(BaseModel):
 class PresetRunRequest(BaseModel):
     node_ids: List[str] = Field(default_factory=list)
     session_id: Optional[str] = None
-    model_profile_id: Optional[str] = None
     use_deep_agent: Optional[bool] = None
-    agent_mode: Optional[Literal["one_shot", "react", "deep_agent"]] = None
+    agent_mode: Optional[Literal["one_shot", "react"]] = None
     industry: Optional[str] = None
     stage: Optional[str] = None
     deliverable_type: Optional[str] = None

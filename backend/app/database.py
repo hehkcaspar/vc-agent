@@ -5,7 +5,7 @@ from app.config import settings
 from app.models import Base
 
 engine = create_async_engine(
-    settings.DATABASE_URL,
+    settings.database_url_async,
     echo=False,
     future=True,
 )

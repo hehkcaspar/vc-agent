@@ -33,8 +33,7 @@ from app.services.preset_registry import (
     load_initial_screening_review_prompt,
 )
 from app.services.workspace import Actor, WorkspaceService
-from app.services.direct_llm import generate_json_one_shot, generate_one_shot
-from app.config import settings
+from app.services.responses_chat import response_text, run_chat_response
 
 _log = logging.getLogger(__name__)
 
@@ -189,16 +188,8 @@ async def run_compose_stage(
     )
 
     try:
-        memo = await asyncio.to_thread(
-            generate_one_shot,
-            system_instruction=system,
-            history=[],
-            user_message_text=user_msg,
-            enable_google_search=False,
-            # Flash is plenty for synthesis; the hard reasoning already
-            # happened in phase 1.
-            model=settings.GEMINI_MODEL,
-        )
+        response = await run_chat_response(instructions=system, message=user_msg)
+        memo = response_text(response)
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"initial_screening: compose failed: {exc}")
         return None, warnings
@@ -269,14 +260,8 @@ async def run_review_stage(
     # (Gemini's `response_mime_type: application/json` gate makes string-
     # salvage regex tricks unnecessary.)
     try:
-        payload_text = await asyncio.to_thread(
-            generate_json_one_shot,
-            system_instruction=system,
-            history=[],
-            user_message_text=user_msg,
-            enable_google_search=False,
-            model=settings.GEMINI_MODEL,
-        )
+        response = await run_chat_response(instructions=system, message=user_msg, json_object=True)
+        payload_text = response_text(response)
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"initial_screening: review failed: {exc}")
         return warnings

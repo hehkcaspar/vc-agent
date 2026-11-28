@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from .fact_store import record_snapshot
 from .file_utils import dossier_path, read_json, write_json
-from .llm_client import generate_structured
+from app.services.research_llm import generate_structured
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,6 @@ async def process_uploads(
 
     try:
         plan = await generate_structured(
-            model=model or settings.ACADEMIC_GEMINI_MODEL,
             prompt_parts=[_PROMPT, "\n\n".join(blobs)],
             response_schema=UploadUpdatePlan,
         )

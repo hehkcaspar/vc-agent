@@ -201,7 +201,7 @@ async def _rank_key_persons(
 ) -> list[dict[str, Any]]:
     """Return up to 5 person dicts (name + role) most worth tracking.
 
-    Uses Flash (``settings.ACADEMIC_GEMINI_MODEL``). Returns fewer than
+    Uses Flash (``the configured Azure deployment``). Returns fewer than
     5 when the ranker decides the tail is low-signal. Falls back to
     "all active founders" on LLM failure.
     """
@@ -242,12 +242,11 @@ async def _rank_key_persons(
     )
 
     from ....config import settings
-    from ...academic.llm_client import generate_structured  # lazy import
+    from app.services.research_llm import generate_structured  # lazy import
     from ..schemas import KeyPersonRankerResult
 
     try:
         result = await generate_structured(
-            model=settings.ACADEMIC_GEMINI_MODEL,
             prompt_parts=[prompt],
             response_schema=KeyPersonRankerResult,
         )
@@ -279,7 +278,7 @@ async def _rank_key_persons(
 
 
 _COMMON_GROUNDING_RULE = (
-    "You MUST use Google Search to find each item. Do NOT rely on "
+    "You MUST use web search to find each item. Do NOT rely on "
     "training-data memory. Every item you emit must be backed by a "
     "specific real article that you actually retrieved. If Google "
     "Search returns no relevant results for this company, return an "
@@ -400,7 +399,7 @@ async def _filter_news(
         return []
 
     from ....config import settings
-    from ...academic.llm_client import generate_structured
+    from app.services.research_llm import generate_structured
     from ..schemas import CompanyNewsFilterResult
 
     candidate_lines = []
@@ -424,7 +423,6 @@ async def _filter_news(
 
     try:
         result = await generate_structured(
-            model=settings.ACADEMIC_GEMINI_MODEL,
             prompt_parts=[prompt],
             response_schema=CompanyNewsFilterResult,
         )
@@ -658,7 +656,7 @@ async def run(
 
     # Grounded search.
     try:
-        from ...academic.llm_client import grounded_search_json
+        from app.services.research_llm import grounded_search_json
     except ImportError:
         sid = await record_snapshot(
             entity_id, SOURCE_ID, detail={"mode": mode, "skipped": "no_llm_client"}

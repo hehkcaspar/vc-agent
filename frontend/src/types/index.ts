@@ -354,15 +354,13 @@ export interface IngestFailedResponse {
 
 export type IngestResponse = IngestSuccessResponse | IngestResolutionRequiredResponse | IngestFailedResponse;
 
-export type ChatModelProfileId = 'gemini_google' | 'kimi_moonshot';
-
 export interface ChatSession {
   id: string;
   entity_id: string;
   title: string | null;
   created_at: string;
   updated_at: string;
-  has_gemini_chain?: boolean;
+  has_chain?: boolean;
 }
 
 export interface ChatMessage {
@@ -370,7 +368,7 @@ export interface ChatMessage {
   session_id: string;
   role: string;
   content: string;
-  model_profile_id?: string | null;
+
   node_ids_json?: string | null;
   created_at: string;
 }

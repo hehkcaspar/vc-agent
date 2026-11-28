@@ -1,4 +1,4 @@
-"""Digest generation service — weekly scholar digest via Gemini."""
+"""Digest generation service — weekly scholar digest via Azure OpenAI."""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ from sqlalchemy import select
 from app.academic_database import AcademicAsyncSessionLocal
 from app.academic_models import Scholar, ScholarEvent
 from app.config import settings
+from app.services.llm import open_llm
+from app.services.responses_chat import response_text
 
 from .evaluation_service import get_latest_eval_scores
 from .file_utils import dossier_path, read_json
-from .llm_client import genai_client
-from google.genai import types as genai_types
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +22,7 @@ DIGESTS_DIR = settings.ACADEMIC_CONFIG_DIR / "digests"
 
 
 async def run_digest_generation() -> None:
-    """Background task: assemble context and generate digest with Gemini."""
+    """Background task: assemble context and generate digest with Azure OpenAI."""
     DIGESTS_DIR.mkdir(parents=True, exist_ok=True)
     today = datetime.now(timezone.utc)
     week_ago = today - timedelta(days=7)
@@ -93,13 +93,9 @@ Write a markdown digest with these sections:
 Be concise and actionable. Focus on investment-relevant insights."""
 
     try:
-        client = genai_client()
-        response = await client.aio.models.generate_content(
-            model=settings.ACADEMIC_GEMINI_MODEL,
-            contents=[{"role": "user", "parts": [{"text": prompt}]}],
-            config=genai_types.GenerateContentConfig(),
-        )
-        digest_content = getattr(response, "text", "") or ""
+        async with open_llm() as client:
+            response = await client.create(prompt, tier="fast")
+        digest_content = response_text(response)
 
         digest_path = DIGESTS_DIR / f"{today.strftime('%Y-%m-%d')}_weekly.md"
         digest_path.write_text(digest_content, encoding="utf-8")

@@ -1,4 +1,4 @@
-"""Initial Screening v2 — split Phase-1 research into survey + 6 parallel
+"""Initial Screening v2 — split Phase-1 research into survey + five parallel
 section agents, then reuse v1's compose + review stages.
 
 Rationale: v1's monolithic Phase-1 agent owns one global tool budget for
@@ -17,7 +17,7 @@ Architecture:
 2. **6 section agents in parallel** (~12-15 tool calls each)
    - Tools: workspace_* + web_search + propose_fact_update.
    - Each writes exactly one JSON: ``Deliverables/Analysis/initial_screening_v2/{section}.json``.
-   - Failure isolation — one section failing still lets the other five write.
+   - Failure isolation — one section failing still lets the remaining sections write.
 
 3. **Compose** — reuses ``initial_screening_job.run_compose_stage`` with
    the v2 analysis dir + memo path.
@@ -258,7 +258,7 @@ async def run_survey_stage(
     history: List[Tuple[str, str]],
     workspace_context: str,
     pointer_list: str,
-    model_profile_id: Optional[str],
+
     on_status: Optional[Callable[[str], None]] = None,
 ) -> SurveyResult:
     """Run the lightweight survey agent; returns parsed handoff JSON.
@@ -292,7 +292,7 @@ async def run_survey_stage(
         entity=brief,
         system_prompt_extras=system_extras,
         session_id=session_id,
-        model_profile_id=model_profile_id,
+
         run_id=run_id,
         on_status=status_cb,
         preset_id="initial_screening_v2",
@@ -409,7 +409,7 @@ async def _run_one_section(
     run_id: str,
     workspace_context: str,
     pointer_list: str,
-    model_profile_id: Optional[str],
+
     survey: SurveyResult,
     on_status: Optional[Callable[[str], None]] = None,
 ) -> SectionResult:
@@ -462,7 +462,7 @@ async def _run_one_section(
             entity=brief,
             system_prompt_extras=system_extras,
             session_id=session_id,
-            model_profile_id=model_profile_id,
+
             run_id=f"{run_id}:{section_id}",
             on_status=status_cb,
             preset_id="initial_screening_v2",
@@ -610,11 +610,11 @@ async def run_parallel_sections(
     run_id: str,
     workspace_context: str,
     pointer_list: str,
-    model_profile_id: Optional[str],
+
     survey: SurveyResult,
     on_status: Optional[Callable[[str], None]] = None,
 ) -> List[SectionResult]:
-    """Kick off all six section agents concurrently and await them."""
+    """Kick off all five section agents concurrently and await them."""
     _notify(
         on_status,
         f"Dispatching {len(V2_SECTION_IDS)} section agents in parallel...",
@@ -627,7 +627,7 @@ async def run_parallel_sections(
             run_id=run_id,
             workspace_context=workspace_context,
             pointer_list=pointer_list,
-            model_profile_id=model_profile_id,
+
             survey=survey,
             on_status=on_status,
         )
@@ -651,10 +651,10 @@ async def run_research_v2(
     history: List[Tuple[str, str]],
     workspace_context: str,
     pointer_list: str,
-    model_profile_id: Optional[str],
+
     on_status: Optional[Callable[[str], None]] = None,
 ) -> V2ResearchOutcome:
-    """Run the v2 Phase-1 research pipeline: survey → 6 parallel section
+    """Run the v2 Phase-1 research pipeline: survey → five parallel section
     agents. Returns an outcome report (doesn't call compose/review —
     callers do that separately)."""
     import time
@@ -671,7 +671,7 @@ async def run_research_v2(
             history=history,
             workspace_context=workspace_context,
             pointer_list=pointer_list,
-            model_profile_id=model_profile_id,
+
             on_status=on_status,
         )
         _notify(
@@ -698,7 +698,7 @@ async def run_research_v2(
         run_id=run_id,
         workspace_context=workspace_context,
         pointer_list=pointer_list,
-        model_profile_id=model_profile_id,
+
         survey=survey,
         on_status=on_status,
     )

@@ -89,7 +89,7 @@ def build_portfolio_system_prompt(
 
 ## Capabilities
 - You may receive attached files (PDF, images, text) from this entity's workspace.
-- You have access to Google Search when enabled to verify external facts.
+- You have access to web search when enabled to verify external facts.
 - Cite which file you relied on when making claims.
 
 ## Entity
