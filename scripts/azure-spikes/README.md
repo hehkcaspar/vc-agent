@@ -1,7 +1,7 @@
 # Azure OpenAI spikes
 
 Scripts that verified the Gemini to Azure OpenAI conversion for the GCP to Azure migration
-(plan: "VC Agent: GCP to Azure migration plan (final)", the Claude Doc linked from the project memory).
+(plan: `docs/AZURE_MIGRATION.md`).
 They call the real service, cost a few cents per run, and change nothing in the repo or in Azure.
 
 ## Setup
