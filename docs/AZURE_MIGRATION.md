@@ -18,8 +18,8 @@ Azure-native pieces rather than patched.
 - **Not started:** phase 1. The project owner decided on 2026-11-28 not to start it yet. No migration code has changed. The only repository additions are this file and `scripts/azure-spikes/`, on the `gc-deploy` branch. There is no Bicep and no staging environment. GCP production is untouched.
 - **Waiting on the project owner:** (1) the go-ahead to start phase 1; (2) a quota request in small-productions for `gpt-6-luna`, then `gpt-6.1-terra`, whenever the LLM should move off the Sandbox resource; (3) the $150 budget alert, skipped for now; (4) the current Gemini monthly spend, which would size the OpenAI and search budget; (5) whether small-productions credits cover `gpt-6.1-terra`, `gpt-6-luna` and web search; (6) the one-time cleanup of the Cleanup ledger items.
 - **Content-filter behaviour** is untested until real red-flag content runs in end-to-end tests. **Postgres database sizes** have not been measured. **Staging** does not exist yet and needs the Bicep template from workstream A.
-- **When phase 1 is approved:** start two worktree sessions, A (infrastructure) and B (LLM conversion), from `main`. Both read this file first. Workstream A starts with the `sslmode` fix, the scheduler switch and the storage cleanup on `main`, then Bicep. Workstream B starts with `services/llm.py`. List the Azure resources and the estimated cost before creating any staging resources.
-- **This file is on the `gc-deploy` branch,** not `main`. Bring it to `main` before starting worktree sessions from `main`, or they will not see it. Changes to it may still be uncommitted; check `git status`.
+- **When phase 1 is approved:** start two worktree sessions, A (infrastructure) and B (LLM conversion), from `gc-deploy` (see the branch note below). Both read this file first. Workstream A starts with the `sslmode` fix, the scheduler switch and the storage cleanup first, then Bicep. Workstream B starts with `services/llm.py`. List the Azure resources and the estimated cost before creating any staging resources.
+- **Branch base is `gc-deploy`, not `main`.** Checked on 2026-11-28: `gc-deploy` is 56 commits ahead of `main` and holds all the deployable code (`backend/Dockerfile`, `entrypoint.sh`, the Postgres-aware `config.py` including `_to_sync_url`, config seeding, `deploy_cloudrun.sh`, Firebase config). `main` lacks every one of those, so the migration cannot be built from it. Of the 15 commits that `main` has and `gc-deploy` lacks, 14 are cherry-picked duplicates already on `gc-deploy`; only one, a documentation commit, is unique. This file and `scripts/azure-spikes/` are committed on `gc-deploy`.
 
 ## Decisions
 
@@ -31,7 +31,7 @@ Every open question was answered; this table is the contract the rest of the pla
 | Cutover | Overnight or weekend 2-hour window; users told the new URL and that they must log in again |
 | URL | Static Web Apps default domain first; custom domain later as a separate task |
 | Access | Shared password `APP_PASSWORD` enabled (production's is empty today, so the app is open); Entra login later |
-| Branches | Azure deploy files merged into `main`; `gc-deploy` deleted after GCP is retired |
+| Branches | Worktree sessions branch from `gc-deploy`, which holds the deployable code. When the migration is accepted, `gc-deploy` is merged into `main` and then deleted; the merge direction and timing are confirmed with the project owner |
 | Compute | Azure Container Apps, one replica (min = max = 1); start at 1 vCPU / 2 GiB, measure in staging, scale up only if needed |
 | Database | PostgreSQL Flexible Server 16; start at B1ms (1 vCPU, 2 GiB), scale up only if needed; no HA, 14-day backups with PITR; public endpoint, IP firewall, TLS |
 | Files | Azure Files SMB share at the existing mount path; filename sanitization at upload; signed-URL upload flow deleted |
@@ -224,7 +224,7 @@ Everything created or found in Azure so far. Nothing is deleted without the proj
 1. **GCP production is read-only until the cutover the project owner approves separately.** Never deploy, scale, delete or write in project `vc-agent-taihill`. The local `gcloud` default project is a different one (`seeat-webapp-staging`), so pass `--project=vc-agent-taihill` on every command.
 2. **Azure phases need a fresh yes.** Before any phase that creates or changes resources, list the resources and the estimated cost and wait for the user. An approval does not carry to the next phase. Delete nothing; add every created or found-unused resource to the Cleanup ledger.
 3. **Secrets stay out of chat, logs and commands.** Keys live in `backend/.env` (gitignored). Refer to them by name, length or a hash prefix.
-4. **`main` is the canonical branch.** Fix product code there first. The checkout currently sits on `gc-deploy`, which this plan retires. No commits, pushes or deploys unless the user asks.
+4. **Branch from `gc-deploy`.** It is the branch with the deployable code and the one `docs/DEPLOYMENT_GCP.md` describes; `main` lacks the Dockerfile, the Postgres config and the deploy files. Migration work happens on branches cut from `gc-deploy`. Merging into `main` and retiring `gc-deploy` happens only at the end, as the project owner decides. No commits, pushes or deploys unless the user asks.
 5. **Out-of-scope findings go to `docs/BACKLOG.md`,** not only to chat.
 6. **Convert, do not patch.** Replace the Google pieces with Azure-native ones and delete code the new design makes dead; no compatibility shims.
 7. **Acceptance uses real services:** real Azure OpenAI calls and headed Playwright for the UI. Mocks do not count.
@@ -241,7 +241,7 @@ Everything created or found in Azure so far. Nothing is deleted without the proj
 | LLM resource, for now | `Chatgpt0819`, Sandbox subscription, East US, host `Chatgpt0819.services.ai.azure.com`, path `/openai/v1`; deployments `gpt-6.1-terra`, `gpt-6-luna`, `gpt-4o`, `Decision-1.1`; not ours |
 | Local environment file | `backend/.env` (gitignored) holds `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`, plus the old Gemini and Kimi variables to be removed; `AZURE_OPENAI_AUDIO_ENDPOINT` is still to be added |
 | GCP production | Project `vc-agent-taihill`, region `us-central1`. Cloud Run `vc-agent-backend` (min = max = 1, 2 vCPU / 4 GiB), URL `https://vc-agent-backend-6irbeol7gq-uc.a.run.app`. Firebase site `vc-agent-taihill.web.app`. Cloud SQL `vc-agent-db` (Postgres 16.15, `db-f1-micro`) with databases `vc_portfolio` and `academic`. Bucket `vc-agent-taihill-data`: 426 MB, 959 objects (`entities` 645, `scholars` 296, `config` 15, `logs` 2, one stray object). Secrets `gemini-api-key`, `portfolio-db-url`, `academic-db-url`. `APP_PASSWORD` is empty |
-| Repository | `/Users/caspar/Coding_Projects/vc-agent`, canonical branch `main`, checkout on `gc-deploy`; current deployment guide `docs/DEPLOYMENT_GCP.md`; local `venv/` (Python 3.14, `openai` 2.30.0, `langchain-openai` 1.1.12) |
+| Repository | `/Users/caspar/Coding_Projects/vc-agent`, checkout on `gc-deploy` (the branch with the deployable code; `main` is behind it); current deployment guide `docs/DEPLOYMENT_GCP.md`; local `venv/` (Python 3.14, `openai` 2.30.0, `langchain-openai` 1.1.12) |
 | Local tools | `az`, `gcloud`, Ghostscript (`gs`), Node, Cursor |
 
 Not measured yet: the sizes of the two Postgres databases.
@@ -282,7 +282,7 @@ Re-run them after any model, endpoint or SDK change.
 Two worktree sessions run in parallel after phase 0 and meet in staging. Each Azure phase starts only after the project owner approves its resource list and cost estimate.
 
 1. **Phase 0: prerequisites and spikes. Done 2026-11-28.** Providers registered, resource group created, models, prices and quota checked, spikes run on `gpt-5.4-mini`, `gpt-6.1-terra` and `gpt-6-luna`; results are in Verified facts. Not done: the quota request in small-productions (deferred), the budget alert (skipped), the Bicep template.
-2. **Workstream A: infrastructure.** Bicep, storage and upload cleanup, the DB URL fix (`sslmode`), a global scheduler switch (see Schedulers), deploy scripts and docs, migration rehearsal scripts. The `sslmode` fix, the scheduler switch and the storage cleanup land on `main` first.
+2. **Workstream A: infrastructure.** Bicep, storage and upload cleanup, the DB URL fix (`sslmode`), a global scheduler switch (see Schedulers), deploy scripts and docs, migration rehearsal scripts. The `sslmode` fix, the scheduler switch and the storage cleanup land first, on the branch the worktrees share.
 3. **Workstream B: LLM conversion**, in four commit groups with tests rewritten alongside: (a) `llm.py` core and the audio client; (b) chat on Responses with the column rename; (c) grounded sources, digests, verification and the web-search tool; (d) LangChain agents, PDFs and the legacy removals.
 4. **Phase 3: staging.** Temporary environment from the same Bicep, restored from a copy of production data, schedulers off. Run all three acceptance layers.
 5. **Phase 4: cutover.** The runbook below, after the project owner's separate approval.
