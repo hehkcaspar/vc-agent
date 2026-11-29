@@ -1,6 +1,6 @@
 # Deployment: Firebase Hosting (frontend) + Cloud Run + Cloud SQL (backend)
 
-This document describes the previous GCP deployment and is retained for rollback context. Production is hosted on Azure. The [Azure deployment guide](DEPLOYMENT_AZURE.md) covers current operations, and the [migration record](AZURE_MIGRATION.md#cutover-record) records the stopped GCP resources, backup and rollback requirements.
+This document describes the historical GCP deployment. Production is hosted on Azure. The former Cloud Run service, Cloud SQL instance and backups, storage buckets, registry and Secret Manager entries have been deleted. Firebase Hosting remains to redirect the legacy URL to Azure. Use the [Azure deployment guide](DEPLOYMENT_AZURE.md) for current operations and the [decommission record](AZURE_MIGRATION.md#gcp-decommission-record) for recovery status. The commands below describe the old deployment and are not a current rollback procedure.
 
 
 Two-service deploy on Google Cloud. Firebase Hosting serves the Vite SPA;

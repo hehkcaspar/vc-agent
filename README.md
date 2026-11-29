@@ -116,4 +116,4 @@ Use `docs/README.md` as the documentation index.
 
 ## Current Status
 
-Production and staging run on Azure. See the [Azure deployment guide](docs/DEPLOYMENT_AZURE.md) for operations and the [migration record](docs/AZURE_MIGRATION.md#cutover-record) for acceptance evidence and GCP rollback.
+Production runs on Azure. The temporary Azure staging stack was retired after acceptance. See the [Azure deployment guide](docs/DEPLOYMENT_AZURE.md) for operations and the [migration record](docs/AZURE_MIGRATION.md#cutover-record) for acceptance evidence and the current recovery and GCP decommission status.

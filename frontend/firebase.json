@@ -12,32 +12,11 @@
       "vite.config.ts",
       "package*.json"
     ],
-    "cleanUrls": true,
-    "rewrites": [
+    "redirects": [
       {
-        "source": "/api/**",
-        "run": {
-          "serviceId": "vc-agent-backend",
-          "region": "us-central1"
-        }
-      },
-      {
-        "source": "**",
-        "destination": "/index.html"
-      }
-    ],
-    "headers": [
-      {
-        "source": "**/*.@(js|css|woff|woff2|ttf|otf)",
-        "headers": [
-          { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
-        ]
-      },
-      {
-        "source": "/index.html",
-        "headers": [
-          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
-        ]
+        "regex": "^/(.*)$",
+        "destination": "https://calm-glacier-01d8add10.5.azurestaticapps.net/:1",
+        "type": 302
       }
     ]
   }
