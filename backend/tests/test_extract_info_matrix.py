@@ -144,8 +144,10 @@ async def send_user_message(
         f"/entities/{entity_id}/chat/sessions/{session_id}/messages",
         json={"text": text, "node_ids": [], "agent_mode": "one_shot"},
     )
-    # one-shot returns 200 with the reply — we don't care about content
     r.raise_for_status()
+    job = await poll_job(client, entity_id, session_id, r.json()["job_id"], "chat seed")
+    if job.get("status") != "succeeded":
+        raise RuntimeError("Could not seed chat history")
 
 
 async def trigger_preset(

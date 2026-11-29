@@ -1,22 +1,21 @@
-"""ReAct agent harness: workspace-scoped tools + invoke wrapper.
-
-Uses ``langchain.agents.create_agent`` with cherry-picked middleware
-(SummarizationMiddleware + PatchToolCallsMiddleware) — only workspace tools,
-no SDK built-ins.
-
-The legacy Deep Agent harness lives in ``deep_agent_compat.py`` and can be
-removed entirely by deleting that file + ``deepagents`` from requirements.txt.
-"""
+"""Azure Responses ReAct agent with workspace-scoped tools."""
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
+from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+from openai import BadRequestError
+
 from langchain.agents import create_agent as create_langchain_agent
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain.agents.middleware import AgentMiddleware, SummarizationMiddleware
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_openai import ChatOpenAI
+from langgraph.types import Overwrite
 
 from app.config import settings
-from app.services.model_profiles import build_agent_chat_model
+from app.services.llm import LLMContentFilteredError, responses_base_url
 from app.services.prompt_assembly import EntityBrief, build_agent_system_prompt
 from app.services.storage import storage
 from app.services.legal_template_tools import build_legal_template_tools
@@ -49,12 +48,9 @@ def history_to_lc_messages(
 def _extract_last_text(messages: Sequence[BaseMessage]) -> str:
     """Extract text content from the last message in the list.
 
-    Handles both plain string content and list-of-blocks content (Gemini
+    Handles both plain string content and list-of-blocks content (Responses
     returns ``[{"type": "text", "text": "...", "extras": {...}}]``).
     """
-    import logging
-    _log = logging.getLogger(__name__)
-
     last = messages[-1] if messages else None
     if last is None:
         return ""
@@ -65,7 +61,9 @@ def _extract_last_text(messages: Sequence[BaseMessage]) -> str:
     elif isinstance(c, list):
         parts = []
         for block in c:
-            if isinstance(block, dict) and block.get("type") == "text":
+            if isinstance(block, dict) and block.get("type") == "refusal":
+                raise LLMContentFilteredError("Azure OpenAI refused to complete the agent request.")
+            if isinstance(block, dict) and block.get("type") in ("text", "output_text"):
                 parts.append(block.get("text") or "")
             elif isinstance(block, str):
                 parts.append(block)
@@ -73,70 +71,45 @@ def _extract_last_text(messages: Sequence[BaseMessage]) -> str:
         if text.strip():
             return text
 
-    # Last message has no text — log diagnostic info for debugging
-    _log.warning(
-        "Agent returned empty text from last message. "
-        "Total messages: %d, last type: %s, last content type: %s, "
-        "has tool_calls: %s, message types: %s",
-        len(messages),
-        type(last).__name__,
-        type(c).__name__ if c is not None else "None",
-        bool(getattr(last, "tool_calls", None)),
-        [type(m).__name__ for m in messages[-5:]],
-    )
     return ""
 
 
-def _build_agent_core(
-    *,
-    entity: EntityBrief,
-    system_prompt_extras: str,
-    session_id: str,
-    model_profile_id: Optional[str] = None,
-    run_id: Optional[str] = None,
-    on_status: Optional[Callable[[str], None]] = None,
-    preset_id: Optional[str] = None,
-    include_web_search: bool = False,
-    tool_allowlist: Optional[Sequence[str]] = None,
-):
-    """Build the shared components (model, tools, prompt) for any agent mode.
+@lru_cache(maxsize=1)
+def _entra_provider():
+    return get_bearer_token_provider(DefaultAzureCredential(), "https://ai.azure.com/.default")
 
-    ``include_web_search``: when True, appends a Gemini-grounded web search
-    function tool. Opt-in (Initial Screening and future research presets).
 
-    ``tool_allowlist``: when provided, only tools whose name appears in
-    this set are kept. Use to narrow a research sub-agent's attack
-    surface (e.g. v2 section agents get read/write/search only — no tree
-    browsing, no file management — so they can't burn their recursion
-    budget exploring the data room). ``None`` means "all tools".
-    """
-    model = build_agent_chat_model(profile_id=model_profile_id)
-    ws = WorkspaceService(storage)
-    tools = build_workspace_tools(
-        entity.entity_id,
-        session_id,
-        run_id,
-        ws,
-        on_status=on_status,
-        model_profile_id=model_profile_id,
-        preset_id=preset_id,
+def build_agent_chat_model() -> ChatOpenAI:
+    return ChatOpenAI(
+        base_url=responses_base_url(settings),
+        api_key=settings.AZURE_OPENAI_API_KEY.strip() or _entra_provider(),
+        model=settings.AZURE_OPENAI_REASONING_DEPLOYMENT,
+        reasoning={"effort": settings.AZURE_OPENAI_REASONING_EFFORT},
+        use_responses_api=True,
+        output_version="responses/v1",
+        store=False,
     )
-    # Add the entity-agnostic legal-template reader (Tier R1 reference corpus).
-    # Read-only and harmless for presets that don't use it.
-    tools = tools + build_legal_template_tools(on_status=on_status)
-    if include_web_search:
-        from app.services.web_search_tool import build_web_search_tool
-        tools = tools + [build_web_search_tool(on_status=on_status)]
 
-    if tool_allowlist is not None:
-        allowed = set(tool_allowlist)
-        tools = [t for t in tools if getattr(t, "name", None) in allowed]
 
-    system_prompt = build_agent_system_prompt(
-        entity,
-        extras=system_prompt_extras,
-    )
-    return model, tools, system_prompt
+class RepairInterruptedToolCalls(AgentMiddleware):
+    """Close pending tool calls in a restored message history."""
+
+    def before_agent(self, state, runtime):
+        messages = state["messages"]
+        resolved = {item.tool_call_id for item in messages if isinstance(item, ToolMessage)}
+        patched = []
+        for message in messages:
+            patched.append(message)
+            if isinstance(message, AIMessage):
+                for call in message.tool_calls:
+                    if call.get("id") and call["id"] not in resolved:
+                        patched.append(ToolMessage(
+                            name=call["name"], tool_call_id=call["id"],
+                            content="This earlier tool call was interrupted before returning.",
+                        ))
+        if len(patched) != len(messages):
+            return {"messages": Overwrite(patched)}
+        return None
 
 
 def create_react_portfolio_agent(
@@ -144,98 +117,31 @@ def create_react_portfolio_agent(
     entity: EntityBrief,
     system_prompt_extras: str,
     session_id: str,
-    model_profile_id: Optional[str] = None,
     run_id: Optional[str] = None,
     on_status: Optional[Callable[[str], None]] = None,
     preset_id: Optional[str] = None,
     include_web_search: bool = False,
     tool_allowlist: Optional[Sequence[str]] = None,
 ):
-    """Create a ReAct agent with only workspace tools (no SDK built-ins).
+    model = build_agent_chat_model()
+    tools = build_workspace_tools(
+        entity.entity_id, session_id, run_id, WorkspaceService(storage),
+        on_status=on_status, preset_id=preset_id,
+    ) + build_legal_template_tools(on_status=on_status)
 
-    Uses ``langchain.agents.create_agent`` with cherry-picked middleware:
-    - SummarizationMiddleware — auto-compacts context when tokens exceed threshold
-    - PatchToolCallsMiddleware — fixes dangling tool calls from interruptions
+    if tool_allowlist is not None:
+        tools = [tool for tool in tools if tool.name in tool_allowlist]
+    if include_web_search and (tool_allowlist is None or "web_search" in tool_allowlist):
+        tools.append({"type": "web_search"})
 
-    ``include_web_search`` opts in a Gemini-grounded web search function tool
-    for research-oriented presets (Initial Screening).
-    """
-    from deepagents.backends.protocol import (
-        BackendProtocol,
-        EditResult,
-        FileDownloadResponse,
-        WriteResult,
-    )
-    from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
-    from deepagents.middleware.summarization import SummarizationMiddleware
-
-    class _NoOpBackend(BackendProtocol):
-        """Backend that silently accepts writes but stores nothing.
-
-        The SummarizationMiddleware requires a backend to offload compacted
-        history.  We don't need offloading — summarized messages stay in the
-        LangChain message list, and cross-turn history lives in the SQL
-        conversation_messages table.  Using StateBackend caused bugs: the
-        agent would try to read the offloaded files via workspace tools
-        (which can't access StateBackend), wasting steps and producing 500s.
-        """
-
-        def write(self, file_path, content):
-            return WriteResult()
-
-        def edit(self, file_path, old_string, new_string, replace_all=False):
-            return EditResult()
-
-        def read(self, file_path, offset=0, limit=2000):
-            return ""
-
-        def download_files(self, paths):
-            return [
-                FileDownloadResponse(path=p, error="file_not_found")
-                for p in paths
-            ]
-
-        def ls_info(self, path):
-            return []
-
-        def glob_info(self, pattern, path="/"):
-            return []
-
-        def grep_raw(self, pattern, path=None, glob=None):
-            return []
-
-        def upload_files(self, files):
-            return []
-
-    model, tools, system_prompt = _build_agent_core(
-        entity=entity,
-        system_prompt_extras=system_prompt_extras,
-        session_id=session_id,
-        model_profile_id=model_profile_id,
-        run_id=run_id,
-        on_status=on_status,
-        preset_id=preset_id,
-        include_web_search=include_web_search,
-        tool_allowlist=tool_allowlist,
-    )
-    # Use absolute token trigger instead of fraction — ChatGoogleGenerativeAI
-    # doesn't expose model metadata, so fraction-based triggers never fire.
-    # Gemini 3.1 Pro has 1M context; trigger compaction at 800K tokens.
-    # NoOpBackend: summarized messages stay in-place; no file offloading.
-    middleware = [
-        SummarizationMiddleware(
-            model=model,
-            backend=_NoOpBackend(),
-            trigger=("tokens", 800_000),
-            keep=("tokens", 100_000),
-        ),
-        PatchToolCallsMiddleware(),
-    ]
     return create_langchain_agent(
         model=model,
         tools=tools,
-        system_prompt=system_prompt,
-        middleware=middleware,
+        system_prompt=build_agent_system_prompt(entity, extras=system_prompt_extras),
+        middleware=[
+            RepairInterruptedToolCalls(),
+            SummarizationMiddleware(model=model, trigger=("tokens", 96_000), keep=("messages", 24)),
+        ],
     )
 
 
@@ -258,7 +164,12 @@ def invoke_react_portfolio_agent(
         else settings.CHAT_AGENT_RECURSION_LIMIT
     )
     cfg = {"recursion_limit": limit}
-    result = agent.invoke({"messages": lc_messages}, config=cfg)
+    try:
+        result = agent.invoke({"messages": lc_messages}, config=cfg)
+    except BadRequestError as exc:
+        if exc.code == "content_filter":
+            raise LLMContentFilteredError("Azure OpenAI blocked the agent request or response.") from None
+        raise
     _notify_status(on_status, "Composing reply...")
     messages_out = result.get("messages") or []
     text = _extract_last_text(messages_out)

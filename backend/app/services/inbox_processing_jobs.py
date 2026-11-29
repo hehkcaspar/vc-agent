@@ -24,7 +24,8 @@ from app.database import AsyncSessionLocal
 from app.datetime_support import utc_now, utc_now_iso
 from app.models import Entity, WorkspaceNode
 from app.schemas import metadata_json_to_dict
-from app.services.direct_llm import generate_json_one_shot
+from app.services.job_tasks import launch_tracked_task
+from app.services.responses_chat import response_text, run_chat_response
 from app.services.json_loose import parse_json_loose
 from app.services.preset_registry import (
     load_inbox_folder_routing_instruction,
@@ -273,9 +274,7 @@ async def _run_path_a(job_id: str, entity_id: str, file_ids: List[str]) -> None:
         destination_state = await _build_destination_state(db, entity_id)
         notes = await _load_workspace_notes(db, entity_id)
 
-    decision = await asyncio.to_thread(
-        _call_grouping_pass2, summaries, destination_state, notes,
-    )
+    decision = await _call_grouping_pass2(summaries, destination_state, notes)
     if not decision:
         # If Pass 2 failed entirely, mark all as needs_triage
         for s in summaries:
@@ -312,12 +311,12 @@ async def _run_path_a(job_id: str, entity_id: str, file_ids: List[str]) -> None:
             await _append(job_id, "needs_triage", {"path": s["path"], "reason": "unaccounted"})
 
 
-def _call_grouping_pass2(
+async def _call_grouping_pass2(
     summaries: List[dict[str, Any]],
     destination_state: dict[str, Any],
     notes: str,
 ) -> Optional[dict[str, Any]]:
-    """Synchronous Gemini call for Path A Pass 2."""
+    """Get a structured grouping decision for loose inbox files."""
     system_instruction = load_inbox_grouping_instruction()
     payload = {
         "taxonomy": WORKSPACE_TAXONOMY_ENTRIES,
@@ -332,8 +331,10 @@ def _call_grouping_pass2(
         f"INPUT:\n{json.dumps(payload, ensure_ascii=False)}"
     )
     try:
-        raw = generate_json_one_shot(system_instruction, [], user_message, None, False, None)
-        parsed = parse_json_loose(raw)
+        response = await run_chat_response(
+            instructions=system_instruction, message=user_message, tier="fast", json_object=True,
+        )
+        parsed = parse_json_loose(response_text(response))
         if isinstance(parsed, dict):
             return parsed
     except Exception:
@@ -481,8 +482,8 @@ async def _run_path_b(job_id: str, entity_id: str, folder_id: str) -> None:
         notes = await _load_workspace_notes(db, entity_id)
 
     # Step B1: fast routing
-    decision = await asyncio.to_thread(
-        _call_folder_routing_b1, folder_name, tree_listing, destination_state, notes,
+    decision = await _call_folder_routing_b1_with_samples(
+        folder_name, tree_listing, destination_state, notes, None,
     )
     if not decision:
         await _append(job_id, "needs_triage",
@@ -500,8 +501,7 @@ async def _run_path_b(job_id: str, entity_id: str, folder_id: str) -> None:
         async with AsyncSessionLocal() as db:
             destination_state = await _build_destination_state(db, entity_id)
             notes = await _load_workspace_notes(db, entity_id)
-        decision = await asyncio.to_thread(
-            _call_folder_routing_b1_with_samples,
+        decision = await _call_folder_routing_b1_with_samples(
             folder_name, tree_listing, destination_state, notes, sampled,
         )
         if not decision:
@@ -530,18 +530,7 @@ async def _run_path_b(job_id: str, entity_id: str, folder_id: str) -> None:
                       {"path": folder_path, "reason": decision.get("reason") or "needs_triage"})
 
 
-def _call_folder_routing_b1(
-    folder_name: str,
-    tree_listing: str,
-    destination_state: dict[str, Any],
-    notes: str,
-) -> Optional[dict[str, Any]]:
-    return _call_folder_routing_b1_with_samples(
-        folder_name, tree_listing, destination_state, notes, None,
-    )
-
-
-def _call_folder_routing_b1_with_samples(
+async def _call_folder_routing_b1_with_samples(
     folder_name: str,
     tree_listing: str,
     destination_state: dict[str, Any],
@@ -571,8 +560,10 @@ def _call_folder_routing_b1_with_samples(
             f"INPUT:\n{json.dumps(payload, ensure_ascii=False)}"
         )
     try:
-        raw = generate_json_one_shot(system_instruction, [], user_message, None, False, None)
-        parsed = parse_json_loose(raw)
+        response = await run_chat_response(
+            instructions=system_instruction, message=user_message, tier="fast", json_object=True,
+        )
+        parsed = parse_json_loose(response_text(response))
         if isinstance(parsed, dict):
             return parsed
     except Exception:
@@ -817,20 +808,22 @@ async def _extract_file_metadata(entity_id: str, node_id: str) -> Optional[dict[
     or None on failure.
     """
     from app.services.metadata_preprocess_jobs import (
-        create_or_reuse_job,
-        run_metadata_preprocess_job,
+        create_or_reuse_job, get_job_status, run_metadata_preprocess_job,
     )
+
     job_id, scheduled = await create_or_reuse_job(entity_id, node_id)
     if scheduled:
         await run_metadata_preprocess_job(job_id)
     else:
-        # Wait briefly for an in-flight job (shouldn't normally happen here)
         for _ in range(60):
-            from app.services.metadata_preprocess_jobs import get_job_status
             status = await get_job_status(entity_id, job_id)
             if status and status.get("status") in ("succeeded", "failed"):
                 break
             await asyncio.sleep(0.5)
+
+    status = await get_job_status(entity_id, job_id)
+    if not status or status.get("status") != "succeeded":
+        return None
 
     # Read back the extraction from the node's metadata_json
     async with AsyncSessionLocal() as db:
@@ -848,8 +841,8 @@ async def _extract_file_metadata(entity_id: str, node_id: str) -> Optional[dict[
 async def _enqueue_background_extraction(entity_id: str, node_ids: List[str]) -> None:
     """Fire-and-forget per-file extraction for a list of node ids.
 
-    Uses asyncio.create_task to avoid blocking the inbox job. Sequential
-    inside the task to respect Gemini rate limits.  Registers a batch for
+    Files are extracted sequentially in a tracked background task.
+    Registers a batch for
     progress tracking so the frontend can poll extraction status.
     """
     if not node_ids:
@@ -870,24 +863,21 @@ async def _enqueue_background_extraction(entity_id: str, node_ids: List[str]) ->
 
     await register_extraction_batch(entity_id, node_ids, node_names)
 
-    async def _runner(ids: List[str]) -> None:
-        from app.services.metadata_preprocess_jobs import (
-            create_or_reuse_job,
-            run_metadata_preprocess_job,
-        )
-        for nid in ids:
+    async def _runner() -> None:
+        for node_id in node_ids:
             try:
-                jid, scheduled = await create_or_reuse_job(entity_id, nid)
-                if scheduled:
-                    await run_metadata_preprocess_job(jid)
-                await update_batch_progress(entity_id, nid, success=True)
-            except Exception as exc:
-                logger.exception("Background extraction failed for %s", nid)
+                extracted = await _extract_file_metadata(entity_id, node_id)
                 await update_batch_progress(
-                    entity_id, nid, success=False, error_msg=str(exc)[:200],
+                    entity_id, node_id, success=extracted is not None,
+                    error_msg=None if extracted is not None else "Metadata extraction failed.",
+                )
+            except Exception:
+                logger.exception("Background extraction failed for %s", node_id)
+                await update_batch_progress(
+                    entity_id, node_id, success=False, error_msg="Metadata extraction failed.",
                 )
 
-    asyncio.create_task(_runner(list(node_ids)))
+    launch_tracked_task(f"inbox-extraction:{uuid.uuid4()}", _runner)
 
 
 # ──────────────────────────────────────────────────────────────────────

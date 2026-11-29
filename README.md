@@ -8,23 +8,24 @@ VC Portfolio Manager is a web application for managing portfolio companies as ca
 - Ingest files, text, and URLs without data loss.
 - Resolve inbound content to existing/new entities.
 - Browse entity files in a hierarchical **workspace tree** (folders, file versioning, trash/restore, agent annotations).
-- **Entity workspace:** Chat sessions with optional **Agent** mode (LangChain Deep Agents: 13 workspace tools, async **`202`** + job polling, per-request `use_deep_agent` vs server default). **Agent off** = one-shot **`200`** Gemini reply (no tools). **Presets** use the same Agent on/off switch. Selected workspace files provide chat context; in Agent mode the model can browse, read, write, move, and annotate files via tools. Agents see the full workspace tree + descriptions + WORKSPACE_NOTES.md on every turn.
+- **Entity workspace:** Chat sends selected files and conversation history to Azure OpenAI Responses. Agent mode adds workspace and reference tools. Both modes accept a turn as a background job, so the browser can poll for the result and resume after a reload.
 - **File viewer:** Preview workspace files (Markdown, JSON, PDF, images, Office docs) with version history and diff.
 - Support light/dark themes and adaptive layout for desktop/laptop/mobile.
-- **Academic Tracking:** Track scholars and research labs with automated pipelines — identity resolution via Google Scholar (Gemini + Google Search), paper collection via Semantic Scholar API, and AI-generated analysis reports. Includes scholar profile cards with h-index/i10-index/citations, sortable publications table, and report history.
+- **Academic Tracking:** Track scholars and research labs with Google Scholar, Semantic Scholar, and Azure OpenAI-powered analysis. Includes scholar profile cards with h-index/i10-index/citations, sortable publications table, and report history.
 
 ## Tech Stack
 
-- Backend: FastAPI, SQLAlchemy (async), SQLite
+- Backend: FastAPI and SQLAlchemy, with SQLite for local development and PostgreSQL for Azure
 - Frontend: React + TypeScript + Vite + SWR
-- Storage: Local filesystem via `StorageAdapter`
+- Storage: Local filesystem via `StorageAdapter`, backed by Azure Files in cloud deployments
+- Models: Azure OpenAI Responses and separate managed-identity audio transcription
 
 ## Quick Start
 
 ### Prerequisites
 
 - Python 3.11+ (3.13 supported; use the pinned backend requirements as written)
-- Node.js 18+
+- Node.js 20.19+ on the 20.x line, or Node.js 22.12+
 
 ### Setup
 
@@ -47,7 +48,7 @@ pip install -r "backend/requirements.txt"
 **Frontend:**
 ```bash
 cd frontend
-npm install
+npm ci
 cd ..
 ```
 
@@ -115,4 +116,4 @@ Use `docs/README.md` as the documentation index.
 
 ## Current Status
 
-MVP is functional for local use and designed for future extension (cloud storage, smarter matching, artifact generation, and multi-tenant hardening).
+Production and staging run on Azure. See the [Azure deployment guide](docs/DEPLOYMENT_AZURE.md) for operations and the [migration record](docs/AZURE_MIGRATION.md#cutover-record) for acceptance evidence and GCP rollback.

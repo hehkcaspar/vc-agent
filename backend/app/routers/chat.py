@@ -1,4 +1,4 @@
-"""Portfolio entity chat (Gemini + Kimi direct) and preset shortcuts."""
+"""Portfolio entity chat and preset shortcuts."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import JSONResponse, Response
-from sqlalchemy import delete, select
+from openai import OpenAIError
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal, get_db
@@ -30,7 +31,6 @@ from app.schemas import (
     PresetRunJobAccepted,
     ChatMessageJobStatus,
     ChatMessageResponse,
-    ChatMessageResult,
     ChatSessionCreate,
     ChatSessionDetailResponse,
     ChatSessionResponse,
@@ -39,18 +39,10 @@ from app.schemas import (
     PresetRunResponse,
 )
 from app.config import settings
-from app.services.gemini_context import (
-    build_context_parts,
-    build_harness_user_attachment_text,
-    build_selected_files_pointer_list,
-)
-from app.services.direct_llm import (
-    generate_json_one_shot,
-    generate_one_shot,
-    generate_with_interaction,
-    generate_with_kimi,
-)
+from app.services.chat_context import build_context_parts, build_selected_files_pointer_list
+from app.services.responses_chat import response_chain_expired, response_text, run_chat_response
 from app.services.json_loose import parse_json_loose
+from app.services.llm import LLMResponseError
 from app.services.extract_info_signals import (
     SIGNALS_WORKSPACE_PATH,
     build_signals_document,
@@ -81,7 +73,6 @@ from app.services.job_tasks import (
     launch_tracked_task,
     mark_job_cancelled,
 )
-from app.services.model_profiles import normalize_profile_id
 from app.services.preset_registry import (
     get_preset,
     list_presets,
@@ -96,16 +87,6 @@ from app.services.agent_harness import (
     invoke_react_portfolio_agent,
 )
 
-# Deep Agent compat — removable module. Delete deep_agent_compat.py
-# and deepagents from requirements.txt to fully remove.
-try:
-    from app.services.deep_agent_compat import (
-        create_portfolio_agent,
-        invoke_portfolio_agent,
-    )
-    DEEP_AGENT_AVAILABLE = True
-except ImportError:
-    DEEP_AGENT_AVAILABLE = False
 from app.services.prompt_assembly import EntityBrief, build_portfolio_system_prompt
 from app.services.storage import storage
 from app.services.workspace import WorkspaceService, Actor
@@ -113,7 +94,7 @@ from app.services.workspace import WorkspaceService, Actor
 router = APIRouter(tags=["entity-chat"])
 workspace_service = WorkspaceService(storage)
 
-AGENT_MODES = {"one_shot", "react", "deep_agent"}
+AGENT_MODES = {"one_shot", "react"}
 
 
 def _resolve_agent_mode(
@@ -409,9 +390,8 @@ async def run_chat_agent_job(job_id: str) -> None:
             agent_run_id_snap = job.agent_run_id or str(uuid.uuid4())
             harness_extras_snap = job.harness_extras
             session_id_snap = job.session_id
-            model_profile_id_snap = job.model_profile_id
 
-            agent_mode_snap = job.agent_mode or "deep_agent"
+
 
             job.agent_run_id = agent_run_id_snap
             job.status = "running"
@@ -424,24 +404,19 @@ async def run_chat_agent_job(job_id: str) -> None:
                 entity=brief,
                 system_prompt_extras=harness_extras_snap,
                 session_id=session_id_snap,
-                model_profile_id=model_profile_id_snap,
+
                 run_id=agent_run_id_snap,
                 on_status=on_status,
             )
             lc_messages = history_to_lc_messages(history, user_turn)
-            if agent_mode_snap == "deep_agent" and DEEP_AGENT_AVAILABLE:
-                agent = create_portfolio_agent(**kwargs)
-                return invoke_portfolio_agent(
-                    agent, lc_messages, on_status=on_status,
-                )
-            else:
-                # ReAct (default) or fallback when deep_agent unavailable
-                agent = create_react_portfolio_agent(**kwargs)
-                return invoke_react_portfolio_agent(
-                    agent, lc_messages, on_status=on_status,
-                )
+            agent = create_react_portfolio_agent(
+                **kwargs, include_web_search=settings.CHAT_ENABLE_WEB_SEARCH,
+            )
+            return invoke_react_portfolio_agent(agent, lc_messages, on_status=on_status)
 
         reply_text, raw = await asyncio.to_thread(_run_agent)
+        if not reply_text.strip():
+            raise RuntimeError("Azure OpenAI agent returned no final chat reply.")
         if isinstance(raw, dict):
             message_count = len(raw.get("messages") or [])
             tool_trace = {
@@ -487,7 +462,7 @@ async def run_chat_agent_job(job_id: str) -> None:
             session_id=job.session_id,
             role="assistant",
             content=reply_text,
-            model_profile_id=job.model_profile_id,
+
         )
         db.add(assistant_msg)
         # Force the INSERT before we set the FK on the job row — Postgres
@@ -705,9 +680,8 @@ async def run_preset_agent_job(job_id: str) -> None:
             agent_run_id_snap = job.agent_run_id or str(uuid.uuid4())
             harness_extras_snap = job.harness_extras
             session_id_snap = job.session_id
-            model_profile_id_snap = job.model_profile_id
 
-            agent_mode_snap = job.agent_mode or "deep_agent"
+
 
             job.agent_run_id = agent_run_id_snap
             job.status = "running"
@@ -728,7 +702,7 @@ async def run_preset_agent_job(job_id: str) -> None:
             history_snap = list(history)
 
         # --- initial_screening_v2: bypass single-agent path ---------------
-        # Run survey + 6 parallel section agents + compose + review here,
+        # Run survey + 5 parallel section agents + compose + review here,
         # then emit the assistant message and return. The rest of this
         # function handles v1 presets untouched.
         if preset_id == "initial_screening_v2":
@@ -746,7 +720,7 @@ async def run_preset_agent_job(job_id: str) -> None:
                 history=history_snap,
                 workspace_context=workspace_context_snap,
                 pointer_list=pointer_list_snap,
-                model_profile_id=model_profile_id_snap,
+
                 on_status=on_status,
             )
 
@@ -819,7 +793,7 @@ async def run_preset_agent_job(job_id: str) -> None:
                     session_id=job.session_id,
                     role="assistant",
                     content=content,
-                    model_profile_id=normalize_profile_id(model_profile_id_snap),
+
                 )
                 db.add(assistant_msg)
 
@@ -871,39 +845,20 @@ async def run_preset_agent_job(job_id: str) -> None:
                 entity=brief,
                 system_prompt_extras=harness_extras_snap,
                 session_id=session_id_snap,
-                model_profile_id=model_profile_id_snap,
+
                 run_id=agent_run_id_snap,
                 on_status=on_status,
                 preset_id=preset_id,
             )
             lc_messages = history_to_lc_messages(history, user_turn)
-            if agent_mode_snap == "deep_agent" and DEEP_AGENT_AVAILABLE:
-                agent = create_portfolio_agent(**kwargs)
-                return invoke_portfolio_agent(
-                    agent, lc_messages, on_status=on_status,
-                )
-            else:
-                # Initial Screening's phase-1 research agent needs Google-
-                # grounded web search. Opt-in per preset so other presets
-                # don't get the tool by default.
-                react_kwargs = dict(kwargs)
-                recursion_override: Optional[int] = None
-                if preset_id == "initial_screening":
-                    react_kwargs["include_web_search"] = True
-                    # Six section JSONs × (~2 file reads + 1 web search + 1
-                    # write) + survey overhead = ~40-50 tool calls in a tight
-                    # workspace, ~60-80 in a rich one. The .env default (50)
-                    # is too tight; give this preset its own headroom without
-                    # relaxing the global cap.
-                    recursion_override = max(
-                        120, settings.CHAT_AGENT_RECURSION_LIMIT,
-                    )
-                agent = create_react_portfolio_agent(**react_kwargs)
-                return invoke_react_portfolio_agent(
-                    agent, lc_messages,
-                    on_status=on_status,
-                    recursion_limit=recursion_override,
-                )
+            is_screening = preset_id == "initial_screening"
+            agent = create_react_portfolio_agent(
+                **kwargs, include_web_search=is_screening and settings.CHAT_ENABLE_WEB_SEARCH,
+            )
+            return invoke_react_portfolio_agent(
+                agent, lc_messages, on_status=on_status,
+                recursion_limit=max(120, settings.CHAT_AGENT_RECURSION_LIMIT) if is_screening else None,
+            )
 
         deliverable_body, raw = await asyncio.to_thread(_run_agent)
 
@@ -1285,7 +1240,7 @@ async def run_preset_agent_job(job_id: str) -> None:
                     session_id=job.session_id,
                     role="assistant",
                     content=content,
-                    model_profile_id=normalize_profile_id(model_profile_id_snap),
+
                 )
                 db.add(assistant_msg)
 
@@ -1773,7 +1728,7 @@ async def run_preset_agent_job(job_id: str) -> None:
                     session_id=job.session_id,
                     role="assistant",
                     content=content,
-                    model_profile_id=normalize_profile_id(model_profile_id_snap),
+
                 )
                 db.add(assistant_msg)
 
@@ -1881,7 +1836,7 @@ async def run_preset_agent_job(job_id: str) -> None:
                     session_id=job.session_id,
                     role="assistant",
                     content=content,
-                    model_profile_id=normalize_profile_id(model_profile_id_snap),
+
                 )
                 db.add(assistant_msg)
 
@@ -2032,7 +1987,7 @@ async def run_preset_agent_job(job_id: str) -> None:
                 session_id=job.session_id,
                 role="assistant",
                 content=json.dumps(deliverable_card),
-                model_profile_id=normalize_profile_id(model_profile_id_snap),
+
             )
             db.add(assistant_msg)
             res2 = await db.execute(
@@ -2122,22 +2077,6 @@ def _history_from_messages(
 logger = logging.getLogger(__name__)
 
 
-def _interaction_still_valid(session: ConversationSession) -> bool:
-    """Check if the session's Gemini Interactions API chain is still valid (within TTL)."""
-    if not session.last_gemini_interaction_id:
-        return False
-    if not session.last_gemini_interaction_at:
-        return False
-    age = (utc_now() - session.last_gemini_interaction_at).days
-    return age < settings.GEMINI_INTERACTION_TTL_DAYS
-
-
-def _is_interaction_not_found(e: Exception) -> bool:
-    """Check if a Gemini exception indicates the previous_interaction_id was invalid/expired."""
-    err_str = str(e).lower()
-    return "not found" in err_str or "interaction" in err_str
-
-
 async def _build_history_with_summary(
     all_messages: List[ConversationMessage],
     max_pairs: int,
@@ -2158,18 +2097,16 @@ async def _build_history_with_summary(
     truncated = all_pairs[: -(max_pairs * 2)]
 
     try:
-        summary = await asyncio.to_thread(
-            generate_one_shot,
-            system_instruction="You are a conversation summarizer.",
-            history=[],
-            user_message_text=(
+        response = await run_chat_response(
+            instructions="You are a conversation summarizer.",
+            message=(
                 "Summarize this conversation concisely. "
                 "Preserve key facts, decisions, and context.\n\n"
-                + "\n".join(f"{r.title()}: {t}" for r, t in truncated)
+                + "\n".join(f"{role.title()}: {text}" for role, text in truncated)
             ),
-            enable_google_search=False,
-            model=settings.GEMINI_METADATA_EXTRACTION_MODEL,
+            tier="fast",
         )
+        summary = response_text(response)
     except Exception:
         logger.warning("History summarization failed; proceeding without summary")
         return history, None
@@ -2351,243 +2288,212 @@ async def cancel_chat_message_job(
     job = res.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.status in TERMINAL_JOB_STATUSES:
+    cancelled = await db.execute(
+        update(ChatCompletionJob)
+        .where(
+            ChatCompletionJob.id == job_id,
+            ChatCompletionJob.status.notin_(TERMINAL_JOB_STATUSES),
+        )
+        .values(status="cancelled", step_detail="Cancelled by user", updated_at=utc_now())
+    )
+    if not cancelled.rowcount:
         return {"ok": True, "cancelled": False}
-    job.status = "cancelled"
-    job.step_detail = "Cancelled by user"
-    job.updated_at = utc_now()
     await db.commit()
     await cancel_tracked_task(f"chat:{job_id}")
     return {"ok": True, "cancelled": True}
 
 
+async def run_chat_response_job(job_id: str) -> None:
+    """Run ordinary Responses chat outside the HTTP request."""
+    warnings: list[str] = []
+    try:
+        async with AsyncSessionLocal() as db:
+            claimed = await db.execute(
+                update(ChatCompletionJob)
+                .where(ChatCompletionJob.id == job_id, ChatCompletionJob.status == "pending")
+                .values(status="running", step_detail="Preparing chat context…")
+            )
+            if not claimed.rowcount:
+                return
+
+            job = await db.get(ChatCompletionJob, job_id)
+            entity = await _get_entity(db, job.entity_id)
+            session = await _get_session(db, job.entity_id, job.session_id)
+            user = await db.get(ConversationMessage, job.user_message_id)
+            node_ids = json.loads(job.node_ids_json)
+            nodes = await _load_nodes(db, job.entity_id, node_ids)
+            previous_response_id = session.last_response_id if session.has_chain else None
+            history = await db.scalars(
+                select(ConversationMessage)
+                .where(
+                    ConversationMessage.session_id == session.id,
+                    ConversationMessage.created_at < user.created_at,
+                )
+                .order_by(ConversationMessage.created_at, ConversationMessage.id)
+            )
+            prior = list(history)
+            brief = EntityBrief(entity_id=entity.id, name=entity.name, website=entity.website)
+            await db.commit()
+
+        context_parts, warnings = await build_context_parts(nodes)
+        await _job_step_update(job_id, "Generating reply…")
+        instructions = build_portfolio_system_prompt(
+            brief,
+            diff_summary=f"{len(node_ids)} file(s) attached for this turn." if node_ids else None,
+            task_block="Answer the user's latest message using the attached context and search when needed.",
+        )
+        store = settings.AZURE_OPENAI_RESPONSE_TTL_DAYS > 0
+        response_options = {
+            "instructions": instructions,
+            "attachments": context_parts,
+            "web_search": settings.CHAT_ENABLE_WEB_SEARCH,
+            "store": store,
+        }
+
+        async def fresh_response():
+            history_pairs, summary = await _build_history_with_summary(
+                prior, settings.CHAT_MAX_HISTORY_MESSAGES // 2
+            )
+            text = f"{summary}\n\n{user.content}" if summary else user.content
+            return await run_chat_response(message=text, history=history_pairs, **response_options)
+
+        if previous_response_id:
+            try:
+                response = await run_chat_response(
+                    message=user.content, previous_response_id=previous_response_id, **response_options
+                )
+            except OpenAIError as exc:
+                if not response_chain_expired(exc):
+                    raise
+                logger.info("Azure chat response chain expired; resuming from stored messages")
+                response = await fresh_response()
+        else:
+            response = await fresh_response()
+
+        reply = response_text(response)
+        async with AsyncSessionLocal() as db:
+            completed = await db.execute(
+                update(ChatCompletionJob)
+                .where(ChatCompletionJob.id == job_id, ChatCompletionJob.status == "running")
+                .values(status="succeeded", step_detail="Done", warnings_json=json.dumps(warnings))
+            )
+            if not completed.rowcount:
+                return
+            session = await _get_session(db, job.entity_id, job.session_id)
+            assistant = ConversationMessage(session_id=session.id, role="assistant", content=reply)
+            db.add(assistant)
+            await db.flush()
+            completed_job = await db.get(ChatCompletionJob, job_id)
+            completed_job.assistant_message_id = assistant.id
+            session.last_response_id = response.id if store else None
+            session.last_response_at = utc_now() if store else None
+            session.updated_at = utc_now()
+            await db.commit()
+    except asyncio.CancelledError:
+        await mark_job_cancelled(AsyncSessionLocal, ChatCompletionJob, job_id)
+        raise
+    except Exception as exc:
+        if isinstance(exc, LLMResponseError):
+            message = str(exc)
+        elif isinstance(exc, HTTPException):
+            message = str(exc.detail)
+        elif isinstance(exc, OpenAIError):
+            message = "Azure OpenAI request failed."
+        else:
+            message = "Chat could not complete."
+        logger.warning("Chat response job %s failed (%s)", job_id, type(exc).__name__)
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(ChatCompletionJob)
+                .where(
+                    ChatCompletionJob.id == job_id,
+                    ChatCompletionJob.status.notin_(TERMINAL_JOB_STATUSES),
+                )
+                .values(
+                    status="failed", step_detail="Failed",
+                    error_message=message, warnings_json=json.dumps(warnings),
+                )
+            )
+            await db.commit()
+
+
 @router.post(
     "/entities/{entity_id}/chat/sessions/{session_id}/messages",
-    response_model=None,
-    responses={
-        200: {"model": ChatMessageResult},
-        202: {"model": ChatMessageJobAccepted},
-    },
+    status_code=202,
+    response_model=ChatMessageJobAccepted,
 )
 async def post_chat_message(
     entity_id: str,
     session_id: str,
     body: ChatMessageCreate,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    entity = await _get_entity(db, entity_id)
-    session = await _get_session(db, entity_id, session_id)
+    await _get_entity(db, entity_id)
+    await _load_nodes(db, entity_id, body.node_ids)
 
-    result = await db.execute(
-        select(ConversationMessage)
-        .where(ConversationMessage.session_id == session_id)
-        .order_by(ConversationMessage.created_at.asc())
+    # Serialize enqueue per session so two requests cannot start from the same response chain.
+    updated = await db.execute(
+        update(ConversationSession)
+        .where(ConversationSession.id == session_id, ConversationSession.entity_id == entity_id)
+        .values(updated_at=utc_now())
     )
-    prior = result.scalars().all()
-    history = _history_from_messages(
-        prior, settings.CHAT_MAX_HISTORY_MESSAGES // 2
+    if not updated.rowcount:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    active_job_id = await db.scalar(
+        select(ChatCompletionJob.id)
+        .where(
+            ChatCompletionJob.session_id == session_id,
+            ChatCompletionJob.status.in_(("pending", "running")),
+        )
+        .limit(1)
     )
+    if active_job_id:
+        raise HTTPException(status_code=409, detail="This chat already has a running task.")
 
-    nodes = await _load_nodes(db, entity_id, body.node_ids)
-    profile_id = normalize_profile_id(body.model_profile_id)
     mode = _resolve_agent_mode(body.agent_mode, body.use_deep_agent)
-    if mode in ("react", "deep_agent"):
-        attach_preamble = ""
-        warnings: List[str] = []
-        context_parts = None
-    elif profile_id == "kimi_moonshot":
-        attach_preamble, warnings = build_harness_user_attachment_text(nodes)
-        context_parts = None
-    else:
-        attach_preamble = ""
-        context_parts, warnings = await build_context_parts(nodes)
-
-    diff_bits = []
-    if body.node_ids:
-        diff_bits.append(f"{len(body.node_ids)} file(s) attached for this turn.")
-    diff_summary = "\n".join(diff_bits) if diff_bits else None
-
-    brief = EntityBrief(
-        entity_id=entity.id,
-        name=entity.name,
-        website=entity.website,
-    )
-    system_prompt = build_portfolio_system_prompt(
-        brief,
-        diff_summary=diff_summary,
-        task_block="Answer the user's latest message using the attached context and search when needed.",
-    )
-
-    run_id: Optional[str] = None
-    tool_trace: Optional[dict] = None
-    reply_text = ""
-
-    if mode in ("react", "deep_agent"):
+    run_id = None
+    extras = ""
+    if mode == "react":
         run_id = str(uuid.uuid4())
-        ctx_note = []
-        if body.node_ids or attach_preamble:
-            ctx_note.append(
-                "The user attached files for this turn; "
-                "use workspace tools to browse or read full documents when needed."
-            )
         task_lines = [
             "Answer the user's latest message using search when needed.",
             "Use workspace_* tools to list, read, and manage files.",
         ]
-        if ctx_note:
-            task_lines.insert(0, ctx_note[0])
-        extras = ""
-        if diff_summary:
-            extras += f"## File context\n{diff_summary}\n\n"
-        extras += "## Task\n" + "\n".join(task_lines)
-
-        user_msg = ConversationMessage(
-            id=str(uuid.uuid4()),
-            session_id=session_id,
-            role="user",
-            content=body.text.strip(),
-            model_profile_id=profile_id,
-            node_ids_json=json.dumps(body.node_ids) if body.node_ids else None,
-        )
-        db.add(user_msg)
-        await db.flush()
-        job = ChatCompletionJob(
-            id=str(uuid.uuid4()),
-            entity_id=entity_id,
-            session_id=session_id,
-            user_message_id=user_msg.id,
-            status="pending",
-            step_detail="Queued...",
-            agent_run_id=run_id,
-            node_ids_json=json.dumps(body.node_ids),
-            model_profile_id=body.model_profile_id,
-            harness_extras=extras,
-            warnings_json=json.dumps(warnings),
-            agent_mode=mode,
-        )
-        db.add(job)
-        session.updated_at = utc_now()
-        await db.commit()
-        await db.refresh(user_msg)
-        launch_tracked_task(f"chat:{job.id}", lambda: run_chat_agent_job(job.id))
-        return JSONResponse(
-            status_code=202,
-            content=ChatMessageJobAccepted(
-                job_id=job.id,
-                user_message=ChatMessageResponse.model_validate(user_msg),
-                warnings=warnings,
-            ).model_dump(mode="json"),
-        )
-
-    try:
-        if profile_id == "kimi_moonshot":
-            # Kimi: stateless, text-only attachments
-            history_pairs, summary_preamble = await _build_history_with_summary(
-                prior, settings.CHAT_MAX_HISTORY_MESSAGES // 2
+        if body.node_ids:
+            extras = f"\n\n## File context\n{len(body.node_ids)} file(s) attached for this turn."
+            task_lines.insert(
+                0, "The user attached files for this turn; "
+                "use workspace tools to browse or read full documents when needed."
             )
-            user_text = body.text.strip()
-            if attach_preamble:
-                user_text = attach_preamble + "\n\n--- User message ---\n" + user_text
-            if summary_preamble:
-                user_text = summary_preamble + "\n\n" + user_text
+        extras += "\n\n## Task\n" + "\n".join(task_lines)
 
-            reply_text = await asyncio.to_thread(
-                generate_with_kimi,
-                system_instruction=system_prompt,
-                history=history_pairs,
-                user_message_text=user_text,
-            )
-
-            # Invalidate Gemini chain
-            session.last_gemini_interaction_id = None
-            session.last_gemini_interaction_at = None
-        else:
-            # Gemini with Interactions API
-            prev_id = (
-                session.last_gemini_interaction_id
-                if _interaction_still_valid(session)
-                else None
-            )
-
-            if prev_id:
-                history_for_fresh = None
-                summary_preamble = None
-            else:
-                history_pairs, summary_preamble = await _build_history_with_summary(
-                    prior, settings.CHAT_MAX_HISTORY_MESSAGES // 2
-                )
-                history_for_fresh = history_pairs
-
-            user_text = body.text.strip()
-            if summary_preamble:
-                user_text = summary_preamble + "\n\n" + user_text
-
-            try:
-                reply_text, new_id = await asyncio.to_thread(
-                    generate_with_interaction,
-                    system_instruction=system_prompt,
-                    user_message_text=user_text,
-                    context_parts=context_parts,
-                    previous_interaction_id=prev_id,
-                    history_for_fresh_chain=history_for_fresh,
-                )
-            except Exception as e:
-                if prev_id and _is_interaction_not_found(e):
-                    # Chain broke — fall back to fresh
-                    logger.warning("Gemini interaction chain broke (prev_id=%s): %s", prev_id, e)
-                    if not history_for_fresh:
-                        history_pairs, summary_preamble = await _build_history_with_summary(
-                            prior, settings.CHAT_MAX_HISTORY_MESSAGES // 2
-                        )
-                        history_for_fresh = history_pairs
-                        if summary_preamble:
-                            user_text = summary_preamble + "\n\n" + body.text.strip()
-                    reply_text, new_id = await asyncio.to_thread(
-                        generate_with_interaction,
-                        system_instruction=system_prompt,
-                        user_message_text=user_text,
-                        context_parts=context_parts,
-                        previous_interaction_id=None,
-                        history_for_fresh_chain=history_for_fresh,
-                    )
-                else:
-                    raise
-
-            session.last_gemini_interaction_id = new_id
-            session.last_gemini_interaction_at = utc_now()
-
-    except ValueError as e:
-        raise HTTPException(status_code=503, detail=str(e)) from e
-    except RuntimeError as e:
-        raise HTTPException(status_code=502, detail=str(e)) from e
-
-    user_msg = ConversationMessage(
-        id=str(uuid.uuid4()),
+    node_ids_json = json.dumps(body.node_ids)
+    user = ConversationMessage(
         session_id=session_id,
         role="user",
         content=body.text.strip(),
-        model_profile_id=profile_id,
-        node_ids_json=json.dumps(body.node_ids) if body.node_ids else None,
+        node_ids_json=node_ids_json if body.node_ids else None,
     )
-    assistant_msg = ConversationMessage(
-        id=str(uuid.uuid4()),
+    db.add(user)
+    await db.flush()
+    job = ChatCompletionJob(
+        entity_id=entity_id,
         session_id=session_id,
-        role="assistant",
-        content=reply_text,
-        model_profile_id=profile_id,
+        user_message_id=user.id,
+        status="pending",
+        step_detail="Queued…",
+        agent_run_id=run_id,
+        node_ids_json=node_ids_json,
+        harness_extras=extras,
+        agent_mode=mode,
     )
-    db.add(user_msg)
-    db.add(assistant_msg)
-    session.updated_at = utc_now()
+    db.add(job)
     await db.commit()
-    await db.refresh(assistant_msg)
 
-    return ChatMessageResult(
-        assistant_message=assistant_msg,
-        warnings=warnings,
-        run_id=run_id,
-        tool_trace=tool_trace,
+    runner = run_chat_agent_job if mode == "react" else run_chat_response_job
+    launch_tracked_task(f"chat:{job.id}", lambda: runner(job.id))
+    return ChatMessageJobAccepted(
+        job_id=job.id, user_message=ChatMessageResponse.model_validate(user)
     )
 
 
@@ -2609,7 +2515,7 @@ async def run_chat_preset(
         raise HTTPException(status_code=404, detail="Unknown preset")
 
     nodes = await _load_nodes(db, entity_id, body.node_ids)
-    profile_id = normalize_profile_id(body.model_profile_id)
+
     mode = _resolve_agent_mode(body.agent_mode, body.use_deep_agent)
     # extract_info + legal_review always run in react mode — they browse the
     # workspace, call workspace_read_file on selected docs, and need a
@@ -2620,8 +2526,8 @@ async def run_chat_preset(
     }:
         mode = "react"
 
-    # ----- Agent path (react or deep_agent): background job, return 202 -----
-    if mode in ("react", "deep_agent"):
+    # ----- Agent path: background job, return 202 -----
+    if mode == "react":
         if not body.session_id:
             raise HTTPException(
                 status_code=400,
@@ -2684,7 +2590,7 @@ async def run_chat_preset(
             # top-level task_body is used. Stub a label for the user
             # message summary line only.
             task_body = (
-                "Run Initial Screening v2: split research (survey + 6 "
+                "Run Initial Screening v2: split research (survey + 5 "
                 "parallel section agents) → compose → fact-check."
             )
         else:
@@ -2701,7 +2607,7 @@ async def run_chat_preset(
             session_id=body.session_id,
             role="user",
             content=f"▶ Run preset: {preset.label}",
-            model_profile_id=profile_id,
+
             node_ids_json=json.dumps(body.node_ids) if body.node_ids else None,
         )
         db.add(user_msg)
@@ -2724,7 +2630,7 @@ async def run_chat_preset(
             step_detail="Queued...",
             agent_run_id=str(uuid.uuid4()),
             node_ids_json=json.dumps(body.node_ids),
-            model_profile_id=body.model_profile_id,
+
             harness_extras=extras,
             warnings_json=json.dumps(warnings),
             preset_payload_json=json.dumps(preset_payload),
@@ -2746,16 +2652,8 @@ async def run_chat_preset(
             ).model_dump(mode="json"),
         )
 
-    # ----- Synchronous (one-shot) path -----
-    context_parts = None
-    if profile_id == "kimi_moonshot":
-        multimodal_parts = []
-        attach_preamble, warnings = build_harness_user_attachment_text(nodes)
-        context_parts = None
-    else:
-        multimodal_parts = []
-        attach_preamble = ""
-        context_parts, warnings = await build_context_parts(nodes)
+    # ----- One-shot path -----
+    context_parts, warnings = await build_context_parts(nodes)
 
     history: List[Tuple[str, str]] = []
     if body.session_id:
@@ -2800,61 +2698,31 @@ async def run_chat_preset(
 
     file_suffix = ".json" if preset.output_kind == "json" else ".md"
 
+    json_output = preset.output_kind == "json"
+    user_text = (
+        "Using the attached materials and web search when enabled, output a single "
+        "JSON object as specified in the system instructions."
+        if json_output else
+        "Execute the instructions above and output the full markdown report now."
+    )
     try:
-        if preset.output_kind == "json":
-            preset_user_text = (
-                "Using only the attached materials (and Google Search when enabled), "
-                "output a single JSON object exactly as specified in the system instructions."
-            )
-            if profile_id == "kimi_moonshot":
-                if attach_preamble:
-                    preset_user_text = attach_preamble + "\n\n--- User instruction ---\n" + preset_user_text
-                raw_json = await asyncio.to_thread(
-                    generate_with_kimi,
-                    system_instruction=system_prompt,
-                    history=history,
-                    user_message_text=preset_user_text,
-                )
-            else:
-                raw_json = await asyncio.to_thread(
-                    generate_json_one_shot,
-                    system_instruction=system_prompt,
-                    history=history,
-                    user_message_text=preset_user_text,
-                    context_parts=context_parts,
-                )
+        response = await run_chat_response(
+            instructions=system_prompt, message=user_text, history=history,
+            attachments=context_parts, web_search=settings.CHAT_ENABLE_WEB_SEARCH,
+            json_object=json_output,
+        )
+        deliverable_body = response_text(response)
+        if json_output:
             try:
-                parsed = parse_json_loose(raw_json)
+                deliverable_body = json.dumps(
+                    parse_json_loose(deliverable_body), indent=2, ensure_ascii=False
+                )
             except json.JSONDecodeError as e:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"Model returned invalid JSON: {e}",
-                ) from e
-            # Generic JSON preset path — pass the agent's output through
-            # unchanged. extract_info / legal_review have dedicated post-
-            # processing that routes through the async agent job, not here.
-            deliverable_body = json.dumps(parsed, indent=2, ensure_ascii=False)
-        else:
-            preset_user_text = "Execute the instructions above and output the full markdown report now."
-            if profile_id == "kimi_moonshot":
-                if attach_preamble:
-                    preset_user_text = attach_preamble + "\n\n--- User instruction ---\n" + preset_user_text
-                deliverable_body = await asyncio.to_thread(
-                    generate_with_kimi,
-                    system_instruction=system_prompt,
-                    history=history,
-                    user_message_text=preset_user_text,
-                )
-            else:
-                deliverable_body = await asyncio.to_thread(
-                    generate_one_shot,
-                    system_instruction=system_prompt,
-                    history=history,
-                    user_message_text=preset_user_text,
-                    context_parts=context_parts,
-                )
+                raise HTTPException(status_code=502, detail="Model returned invalid JSON.") from e
     except ValueError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
+    except OpenAIError as e:
+        raise HTTPException(status_code=502, detail="Azure OpenAI request failed.") from e
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
 
@@ -2902,7 +2770,7 @@ async def run_chat_preset(
             session_id=body.session_id,
             role="assistant",
             content=json.dumps(deliverable_card),
-            model_profile_id=profile_id,
+
         )
         db.add(note)
         sess.updated_at = utc_now()

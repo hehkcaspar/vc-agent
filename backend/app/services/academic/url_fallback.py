@@ -9,6 +9,6 @@ from app.services.grounded_extraction.url_fallback import (
     VERTEX_REDIRECT_HOST,
     apply_url_fallback,
 )
-from app.services.academic.llm_client import URL_FIELDS  # noqa: F401
+from app.services.research_llm import URL_FIELDS  # noqa: F401
 
 __all__ = ["apply_url_fallback", "URL_FIELDS", "VERTEX_REDIRECT_HOST"]

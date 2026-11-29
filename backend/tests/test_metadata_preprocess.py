@@ -1,4 +1,4 @@
-"""Metadata pre-process jobs (in-memory) + Gemini merge into metadata_json."""
+"""Metadata pre-process jobs (in-memory) + Responses merge into metadata_json."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import io
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -44,8 +46,8 @@ def client():
 
 def test_metadata_preprocess_merges_into_node(client: TestClient, monkeypatch):
     monkeypatch.setattr(
-        "app.services.metadata_preprocess_jobs.generate_json_one_shot",
-        lambda *a, **k: _SAMPLE_LOOKUP_JSON,
+        "app.services.metadata_preprocess_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=_SAMPLE_LOOKUP_JSON, model="test-deployment")),
     )
 
     r = client.post("/entities", json={"name": "Preprocess Co"})

@@ -654,12 +654,7 @@ type UploadMode = 'files' | 'folder' | 'zip' | 'text';
 const sanitizeFilename = (s: string) =>
   s.trim().replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 120) || 'note';
 
-/**
- * Threshold above which we prompt the user to confirm the upload.
- * Large files work fine with signed URLs but network + server commit
- * time grows enough that a "compress first" nudge is kinder than a
- * silent 30-second pause with a slow progress bar.
- */
+// Large uploads can take longer to send and process on the server.
 const LARGE_FILE_WARN_BYTES = 100 * 1024 * 1024;
 
 function humanMb(bytes: number): string {

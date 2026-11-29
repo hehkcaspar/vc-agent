@@ -1,7 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Menu, ChevronLeft, ChevronRight, Briefcase, GraduationCap, Moon, Sun, Settings as SettingsIcon } from 'lucide-react';
-import { ChatModelProfileProvider } from '../context/ChatModelProfileContext';
 import { PortfolioTab } from './PortfolioTab';
 import { AcademicTab } from './academic/AcademicTab';
 import { SettingsPage } from './Settings/SettingsPage';
@@ -209,9 +208,5 @@ function LayoutShell() {
 }
 
 export function Layout() {
-  return (
-    <ChatModelProfileProvider>
-      <LayoutShell />
-    </ChatModelProfileProvider>
-  );
+  return <LayoutShell />;
 }

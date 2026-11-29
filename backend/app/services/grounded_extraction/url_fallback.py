@@ -30,7 +30,7 @@ from typing import Any
 
 import httpx
 
-from app.services.academic.llm_client import (
+from app.services.research_llm import (
     URL_FIELDS,
     active_url_field,
     google_search_url,

@@ -101,7 +101,8 @@ class AcademicChatSession(AcademicBase):
     # V2 — Gemini Interactions API server-side session id. Nullable;
     # the first turn of a session has no previous_interaction_id and
     # this field is populated once the first turn completes.
-    last_interaction_id = Column(String, nullable=True)
+    last_response_id = Column(String, nullable=True)
+    last_response_at = Column(UtcDateTime, nullable=True)
     created_at = Column(UtcDateTime, default=utc_now)
     updated_at = Column(UtcDateTime, default=utc_now, onupdate=utc_now)
 

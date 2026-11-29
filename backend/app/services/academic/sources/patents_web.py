@@ -1,4 +1,4 @@
-"""Layer 2 source — scholar patents via Gemini grounded search.
+"""Layer 2 source — scholar patents via Azure web search.
 
 Uses Path 2 (single-shot with google_search tool) to discover patents
 where the scholar is a named inventor, then Path 1 (generate_structured)
@@ -163,7 +163,7 @@ async def _filter_patents(
         return []
 
     from ....config import settings
-    from ..llm_client import generate_structured
+    from app.services.research_llm import generate_structured
     from ..schemas import NewsFilterResult
 
     affiliation_clause = f" at {affiliation}" if affiliation else ""
@@ -182,7 +182,6 @@ async def _filter_patents(
     )
 
     result = await generate_structured(
-        model=settings.ACADEMIC_GEMINI_MODEL,
         prompt_parts=[prompt],
         response_schema=NewsFilterResult,
     )
@@ -244,7 +243,7 @@ async def run(
         mode_used = "incremental"
 
     try:
-        from ..llm_client import grounded_search_json  # type: ignore
+        from app.services.research_llm import grounded_search_json  # type: ignore
     except ImportError:
         logger.info("patents_web: llm_client not yet available; skipping")
         sid = await record_snapshot(

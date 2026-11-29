@@ -37,10 +37,12 @@ const useDirectApi = /^https?:\/\//i.test(DIRECT_API);
 const API_ORIGIN = useDirectApi ? new URL(DIRECT_API).origin : '';
 
 function targetsOurBackend(urlStr: string): boolean {
-  if (urlStr.startsWith('/')) return true;
-  if (urlStr.startsWith(window.location.origin)) return true;
-  if (useDirectApi && urlStr.startsWith(API_ORIGIN)) return true;
-  return false;
+  try {
+    const origin = new URL(urlStr, window.location.href).origin;
+    return origin === window.location.origin || (useDirectApi && origin === API_ORIGIN);
+  } catch {
+    return false;
+  }
 }
 
 // Install once. Guard against hot-reload re-installing on top of itself.

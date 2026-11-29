@@ -429,56 +429,6 @@ Bulk upload multiple files, preserving relative paths.
 }
 ```
 
-##### POST /entities/{entity_id}/workspace/upload-init
-Issue an upload plan for a new file. On prod (Cloud Run + GCS) returns a pre-signed PUT URL the client uploads directly to `storage.googleapis.com`, bypassing Cloud Run's 32 MB request-body ceiling. On local dev (LocalFilesystemAdapter) returns `use_direct_upload=true` so the client falls back to `POST /workspace/file`.
-
-**Request:**
-```json
-{
-  "path": "Inbox/deck.pdf",
-  "size": 91956224,
-  "mime_type": "application/pdf",
-  "metadata": { "description": "…" }
-}
-```
-
-**Response:**
-```json
-{
-  "upload_id": "uuid",
-  "storage_key": "{entity_id}/workspace/blobs/{upload_id}/deck.pdf",
-  "method": "PUT",
-  "upload_url": "https://storage.googleapis.com/.../deck.pdf?X-Goog-Signature=…",
-  "upload_headers": { "Content-Type": "application/pdf" },
-  "max_bytes": 1073741824,
-  "ttl_seconds": 1800,
-  "use_direct_upload": false
-}
-```
-
-**Errors:**
-- `413` — `size` exceeds `WORKSPACE_MAX_FILE_BYTES`
-- Pre-existing file at `path` — response has `use_direct_upload=true` (overwrite flows through `POST /workspace/file` to preserve version snapshots)
-
-##### POST /entities/{entity_id}/workspace/upload-commit
-Register a blob the client has already PUT to the signed URL. Reads the file's size + sha256 from storage, then calls `WorkspaceService.register_uploaded_blob` to create the `WorkspaceNode` + audit log entry.
-
-**Request:**
-```json
-{
-  "upload_id": "uuid-from-init",
-  "path": "Inbox/deck.pdf",
-  "mime_type": "application/pdf",
-  "metadata": null
-}
-```
-
-**Response:** `WorkspaceNodeResponse` for the registered file.
-
-**Errors:**
-- `404` — no blob found at the canonical storage_key (client never completed the PUT, or signed URL expired)
-- `409` — path already has a node (overwrite via signed URL is not supported)
-
 ##### POST /entities/{entity_id}/workspace/folder?path=...
 Create a new folder.
 
@@ -488,6 +438,20 @@ Create a new folder.
 | path | string | yes | Folder path to create |
 
 **Response:** `WorkspaceNodeResponse` for the created folder.
+
+#### Chunked uploads
+
+Use an upload session for large files and ZIP archives through Static Web Apps. The default maximum size is 1 GiB per file or ZIP. The session is scoped to an entity and held on the running app replica.
+
+| Method and path under `/entities/{entity_id}/workspace` | Contract |
+|---|---|
+| `POST /uploads` | Send JSON with `kind` (`file` or `zip`), `destination`, byte `size`, and optional `mime_type`. Returns HTTP 201 with the upload ID, `chunk_size` (8 MiB), `offset`, and `status`. Use a workspace path for a file or the archive name for a ZIP. |
+| `PUT /uploads/{upload_id}/chunks?offset=N` | Send raw bytes, starting at the current byte offset. Identical retries preserve the offset and avoid duplicate bytes. |
+| `POST /uploads/{upload_id}/complete` | Returns HTTP 202 when the complete upload begins background publication. |
+| `GET /uploads/{upload_id}` | Poll until `succeeded` or `failed`. A successful response contains the created file or archive results. A failure includes `error`. |
+| `DELETE /uploads/{upload_id}` | Cancel a receiving session. Background publication can finish after the client disconnects. |
+
+Expired sessions and sessions lost to a replica restart must be started again.
 
 #### Versioning
 
@@ -677,7 +641,7 @@ Update node metadata and/or name.
 **Response:** `WorkspaceNodeResponse` for the updated node.
 
 ##### POST /entities/{entity_id}/workspace/node/{node_id}/metadata-preprocess
-Start async Gemini metadata extraction for a file node.
+Start async Azure OpenAI metadata extraction for a file node.
 
 **Response:** `200 OK`
 ```json
@@ -808,23 +772,18 @@ Resolve a parking lot item to an entity.
 
 ---
 
-## Entity chat (one-shot + optional Deep Agent harness)
+## Entity chat
 
 All routes are scoped to an existing entity.
 
 ### Which path runs for `POST .../messages`?
 
-The server computes an **effective** deep-agent flag per request:
+Both modes persist the user turn and return **`202 Accepted`**. The client polls the job while the provider request runs in the background. The mode selects the workflow, and `agent_mode` takes precedence over the legacy `use_deep_agent` flag and `CHAT_DEFAULT_AGENT_MODE`.
 
-```text
-use_deep_agent = body.use_deep_agent if body.use_deep_agent is not None else CHAT_USE_DEEP_AGENT
-```
+- **`agent_mode: "react"`** (Agent mode or `use_deep_agent: true`): the ReAct agent uses workspace tools to read files on demand.
+- **`agent_mode: "one_shot"`** (Chat mode or `use_deep_agent: false`): Azure OpenAI Responses receives the selected attachments and conversation context. The frontend limits selection to 10 attachments in Chat mode.
 
-- **`agent_mode: "react"`** (Agent mode, or legacy `use_deep_agent: true`): ReAct agent (`langchain.agents.create_agent` in `agent_harness.py`) with 13 workspace tools + SummarizationMiddleware. The HTTP handler **persists the user message**, enqueues a **`chat_completion_jobs`** row, returns **`202 Accepted`**, and runs the agent in a **background task** so the client can keep using the API and **poll** job status for step text. No file count limit — agent reads files on demand.
-- **`agent_mode: "deep_agent"`**: Legacy Deep Agent (`deepagents.create_deep_agent` in `deep_agent_compat.py`). Same async job pattern. Removable — falls back to ReAct if `deep_agent_compat.py` is deleted.
-- **`agent_mode: "one_shot"`** (Chat mode, or legacy `use_deep_agent: false`): one-shot model call. Returns **`200 OK`** with the assistant message in the body (no job). Files inlined into the prompt; capped at `MAX_ATTACHMENTS = 10` files, `MAX_TEXT_CHARS = 200,000` per file. Frontend enforces the limit (blocks selection beyond 10, trims on mode switch).
-
-The SPA persists a **Chat / Agent** segmented toggle in `localStorage`; that overrides the server default when set. **Presets** (`POST .../presets/.../run`) also accept `agent_mode` and `model_profile_id`, so shortcut runs can follow the same mode/profile selection.
+The SPA stores the **Chat / Agent** selection in `localStorage` and sends it with each request. Preset shortcuts also accept `agent_mode` where the preset supports both modes.
 
 **Context selection:** Selected `node_ids` inline excerpts from workspace files into the user turn and help edit resolution. They are **optional** in Agent mode: tools can **list/read** all entity workspace nodes without prior selection. In Chat mode, frontend enforces a 10-file selection limit with toast notifications.
 
@@ -832,21 +791,19 @@ The SPA persists a **Chat / Agent** segmented toggle in `localStorage`; that ove
 
 | Variable | Purpose |
 |----------|---------|
-| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | Legacy chat + presets |
-| `GEMINI_MODEL` | Main chat model id (default `gemini-3.1-pro-preview`) |
-| `GEMINI_METADATA_EXTRACTION_MODEL` | Presets such as `extract_info` and **node metadata pre-process** (file lookup JSON); default `gemini-3.1-flash-lite-preview` |
-| `CHAT_USE_DEEP_AGENT` | Server default for deep agent when request omits `use_deep_agent` |
-| `CHAT_DEFAULT_MODEL_PROFILE` | Default profile id if client omits `model_profile_id` |
+| `AZURE_OPENAI_ENDPOINT` | Azure OpenAI Responses endpoint |
+| `AZURE_OPENAI_API_KEY` | Optional key for deployments using key authentication |
+| `AZURE_OPENAI_REASONING_DEPLOYMENT` / `AZURE_OPENAI_FAST_DEPLOYMENT` | Deployment names for the reasoning and fast tiers |
+| `CHAT_DEFAULT_AGENT_MODE` | Server mode when the request omits both mode selectors |
+| `CHAT_ENABLE_WEB_SEARCH` | Enables the native web search tool |
 | `CHAT_AGENT_RECURSION_LIMIT` | LangGraph recursion limit (default 100) |
 | `WORKSPACE_MAX_FILE_BYTES` | Max upload size per file (default 50 MB) |
 | `WORKSPACE_VERSION_RETENTION_DAYS` | How long old file versions are kept (default 30 days) |
-| `MOONSHOT_API_KEY`, `KIMI_CODE_API_KEY`, URLs, `KIMI_CODE_MODEL`, etc. | Moonshot Open Platform vs Kimi Code routing — see `backend/app/config.py`, `backend/.env_sample`, `model_profiles.py` |
+| `CHAT_MAX_ATTACHMENT_BYTES` / `CHAT_MAX_HISTORY_MESSAGES` | Attachment size and history limits |
 
-Other: `CHAT_ENABLE_GOOGLE_SEARCH`, attachment/history limits. Deep-agent steps are pushed to `chat_completion_jobs.step_detail` for UI polling.
+**Agent-mode file handling:** Selected files are passed as a pointer list with path, type, size, and description. The agent reads files on demand via `workspace_read_file`, which can return PDFs as file inputs. Supported Office formats are extracted to text, with LibreOffice available for legacy formats.
 
-**Agent-mode file handling:** In Agent mode, user-selected files are passed as a **pointer list** (path, type, size, description) — no file content is pre-injected. The agent reads files on demand via `workspace_read_file`. For PDFs, Gemini receives compressed native binary (multimodal tool response). Office formats (docx/pptx/xlsx + legacy doc/ppt/xls via LibreOffice) are extracted to text. No file count limit.
-
-**Chat-mode file handling:** In Chat (one-shot) mode, selected files are inlined into a single Gemini call. PDFs are compressed via ghostscript; images sent as native binary. Capped at 10 files / 200k chars per file (backend truncates silently; frontend prevents over-selection).
+**Chat-mode file handling:** Selected files are included in the Responses request. PDFs can be compressed with Ghostscript, images are sent as images, and supported audio is transcribed. The job result carries attachment warnings.
 
 **Agent tools (14 total):** 13 workspace tools — `workspace_get_tree`, `workspace_list_files`, `workspace_read_file`, `workspace_search_files`, `workspace_create_folder`, `workspace_move`, `workspace_rename`, `workspace_write_file`, `workspace_annotate`, `workspace_delete`, `workspace_file_versions`, `workspace_restore_version`, `workspace_history` — plus 1 reference tool `legal_template_read(template_id)` that fetches raw text of a YC SAFE / NVCA template from the catalog (see `GET /settings/legal-templates`). Always loaded together via `agent_harness._build_agent_core`.
 
@@ -879,8 +836,7 @@ Send a user turn. JSON body:
 {
   "text": "What are the top risks?",
   "node_ids": ["uuid"],
-  "model_profile_id": "gemini_google",
-  "use_deep_agent": true
+  "agent_mode": "one_shot"
 }
 ```
 
@@ -888,19 +844,17 @@ Send a user turn. JSON body:
 |-------|----------|-------------|
 | `text` | yes | User message |
 | `node_ids` | no | Workspace node IDs to emphasize this turn |
-| `model_profile_id` | no | `gemini_google` \| `kimi_moonshot` (harness only) |
-| `use_deep_agent` | no | If set, overrides server `CHAT_USE_DEEP_AGENT` for **this** message |
+| `agent_mode` | no | `one_shot` or `react` |
+| `use_deep_agent` | no | Legacy mode selector, used when `agent_mode` is omitted |
 
 **Responses**
 
-- **`202 Accepted`** — Deep agent path. Body (`ChatMessageJobAccepted`): `job_id`, `user_message` (already stored), `warnings`. Client should **poll** `GET .../jobs/{job_id}` until `status` is `succeeded` or `failed`; then load session messages or read `assistant_message` from the job payload.
-- **`200 OK`** — Legacy path. Body (`ChatMessageResult`): `assistant_message`, `warnings`.
-
-One-shot: files inlined (Gemini native binary / Kimi text). Agent mode: pointer list only — agent reads files on demand via tools. Search behavior follows the active profile when enabled.
+- **`202 Accepted`** — `job_id`, `user_message` (already stored), `warnings`, and `status`. Poll `GET .../jobs/{job_id}` for the result.
+- **`409 Conflict`** — the session already has a pending or running job. The session detail exposes `active_job_id` for resuming the poll.
 
 ### `GET /entities/{entity_id}/chat/sessions/{session_id}/jobs/{job_id}`
 
-Poll deep-agent progress after a `202` from `POST .../messages`. Returns `ChatMessageJobStatus`: `status` (`pending` \| `running` \| `succeeded` \| `failed`), `step_detail` (human-readable step for UI), optional `assistant_message` when succeeded, `error_message`, `warnings`, `run_id`, `tool_trace`.
+Poll after a `202` from `POST .../messages`. The returned `status` is `pending`, `running`, `succeeded`, `failed`, or `cancelled`. Terminal responses carry the persisted `assistant_message` on success or `error_message` on failure, along with any attachment `warnings`. Agent runs may also return `run_id` and `tool_trace`. Cancel with `POST .../jobs/{job_id}/cancel`.
 
 ### `POST /entities/{entity_id}/chat/presets/{preset_id}/run`
 
@@ -909,24 +863,23 @@ Run a preset and **create a new workspace file** (markdown or JSON, depending on
 ```json
 {
   "node_ids": [],
-  "session_id": "required when use_deep_agent=true",
+  "session_id": "uuid",
   "industry": "optional",
   "stage": "optional",
   "deliverable_type": "optional override",
   "deliverable_status": "optional override",
-  "model_profile_id": "gemini_google",
-  "use_deep_agent": true
+  "agent_mode": "react"
 }
 ```
 
-**Response varies with `use_deep_agent`:**
+`session_id` is required in Agent mode. Extract Info, Legal Review and both screening presets always use Agent mode. Red Team accepts either mode.
 
-- **`use_deep_agent: false`** (synchronous one-shot) — returns **`200 OK`** with `PresetRunResponse`:
+- **Synchronous Chat-mode preset** — returns **`200 OK`** with `PresetRunResponse`:
   ```json
   { "node_id": "uuid", "assistant_summary": "...", "warnings": [] }
   ```
 
-- **`use_deep_agent: true`** (background deep-agent run) — returns **`202 Accepted`** with `PresetRunJobAccepted`:
+- **Background Agent-mode preset** — returns **`202 Accepted`** with `PresetRunJobAccepted`:
   ```json
   {
     "job_id": "uuid",
@@ -936,7 +889,7 @@ Run a preset and **create a new workspace file** (markdown or JSON, depending on
     "status": "pending"
   }
   ```
-  The handler inserts a synthetic user message into the session, creates a `ChatCompletionJob` row (with `preset_payload_json` set so the worker knows to run the preset flow), and schedules `run_preset_agent_job(job_id)` as a FastAPI `BackgroundTasks`. The worker writes `step_detail` exactly like `run_chat_agent_job`, and on success writes the deliverable to the workspace and appends the deliverable-card assistant message.
+  The handler inserts a synthetic user message into the session, creates a `ChatCompletionJob` row (with `preset_payload_json` set so the worker knows to run the preset flow), and starts `run_preset_agent_job(job_id)` as a tracked background task. The worker writes `step_detail` exactly like `run_chat_agent_job`, and on success writes the deliverable to the workspace and appends the deliverable-card assistant message.
 
   **Poll the existing chat-job endpoint** to track progress — no separate preset-job endpoint:
 
@@ -1161,7 +1114,7 @@ Run comparative evaluation between two scholars (background). Sets scholar A to 
 ### Digest
 
 #### POST /academic/digest/generate
-Generate a weekly portfolio digest (background Gemini call).
+Generate a weekly portfolio digest in a background task using Azure OpenAI.
 
 #### GET /academic/digests
 List generated digests.

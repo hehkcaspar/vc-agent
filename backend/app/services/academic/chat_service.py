@@ -1,20 +1,17 @@
-"""Chat service — background job execution for scholar chat sessions.
-
-V2 rewrite: delegates to `scholar_chat.send_chat_turn` (Gemini
-Interactions API). Persists the returned `interaction_id` on the
-session row so the next turn continues the server-side chain.
-"""
-
+"""Background job execution for scholar chat sessions."""
 from __future__ import annotations
 
 import asyncio
 import logging
 import uuid as _uuid
 
-from sqlalchemy import update
+from sqlalchemy import select, update
+from openai import OpenAIError
 
 from app.academic_database import AcademicAsyncSessionLocal
 from app.academic_models import AcademicChatJob, AcademicChatMessage, AcademicChatSession
+from app.config import settings
+from app.datetime_support import utc_now
 from app.services.job_tasks import TERMINAL_JOB_STATUSES, mark_job_cancelled
 
 from .scholar_chat import send_chat_turn
@@ -65,16 +62,34 @@ async def run_chat_job(job_id: str) -> None:
                 )
                 return
 
+            history_rows = (await db.execute(
+                select(AcademicChatMessage)
+                .where(
+                    AcademicChatMessage.session_id == session.id,
+                    AcademicChatMessage.created_at <= user_msg.created_at,
+                    AcademicChatMessage.id != user_msg.id,
+                    AcademicChatMessage.role.in_(("user", "assistant")),
+                )
+                .order_by(AcademicChatMessage.created_at.desc())
+                .limit(settings.CHAT_MAX_HISTORY_MESSAGES)
+            )).scalars().all()
+            history = [(message.role, message.content) for message in reversed(history_rows)]
+            now = utc_now()
+            previous_response_id = None
+            if session.last_response_at and (
+                now - session.last_response_at
+            ).days < settings.AZURE_OPENAI_RESPONSE_TTL_DAYS:
+                previous_response_id = session.last_response_id
             try:
-                reply, new_interaction_id = await send_chat_turn(
-                    scholar_id=job.scholar_id,
-                    user_message=user_msg.content,
-                    previous_interaction_id=session.last_interaction_id,
+                reply, new_response_id = await send_chat_turn(
+                    scholar_id=job.scholar_id, user_message=user_msg.content,
+                    previous_response_id=previous_response_id, history=history,
                 )
             except Exception as e:
-                logger.exception("chat_service: chat turn failed for job %s", job_id)
+                error = "Azure OpenAI request failed." if isinstance(e, OpenAIError) else str(e)
+                logger.warning("Scholar chat job %s failed (%s)", job_id, type(e).__name__)
                 await _set_job_status_if_not_terminal(
-                    db, job_id, status="failed", error_message=str(e)
+                    db, job_id, status="failed", error_message=error
                 )
                 return
 
@@ -85,15 +100,15 @@ async def run_chat_job(job_id: str) -> None:
                 content=reply or "(no reply)",
             )
             db.add(assistant_msg)
-            if new_interaction_id:
-                session.last_interaction_id = new_interaction_id
+            session.last_response_id = new_response_id
+            session.last_response_at = utc_now() if new_response_id else None
             await db.flush()
 
             await _set_job_status_if_not_terminal(
                 db, job_id,
                 status="succeeded",
                 assistant_message_id=assistant_msg.id,
-                agent_run_id=new_interaction_id or None,
+                agent_run_id=new_response_id,
                 step_detail=None,
             )
     except asyncio.CancelledError:

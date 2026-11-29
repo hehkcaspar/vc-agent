@@ -28,7 +28,6 @@ working unchanged.
 
 from .item_triage import TriageDecision, triage
 from .item_verification import (
-    DEFAULT_VERIFY_MODEL,
     VerifyResult,
     verify_item,
 )
@@ -39,7 +38,6 @@ from .url_fallback import VERTEX_REDIRECT_HOST, apply_url_fallback
 __all__ = [
     "verify_item",
     "VerifyResult",
-    "DEFAULT_VERIFY_MODEL",
     "triage",
     "TriageDecision",
     "apply_url_fallback",

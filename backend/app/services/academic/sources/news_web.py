@@ -1,4 +1,4 @@
-"""Layer 2 source — targeted news search via Gemini grounded search.
+"""Layer 2 source — targeted news search via Azure web search.
 
 Uses Path 2 (single-shot with google_search tool). Appends each
 discovered news item as a record to ``news.jsonl`` and marks a
@@ -208,7 +208,7 @@ async def _filter_news(
     if not candidates:
         return []
 
-    from ..llm_client import generate_structured
+    from app.services.research_llm import generate_structured
     from ..schemas import NewsFilterResult
     from ....config import settings
 
@@ -235,7 +235,6 @@ async def _filter_news(
     )
 
     result = await generate_structured(
-        model=settings.ACADEMIC_GEMINI_MODEL,
         prompt_parts=[prompt],
         response_schema=NewsFilterResult,
     )
@@ -308,7 +307,7 @@ async def run(
         mode_used = "incremental"
 
     try:
-        from ..llm_client import grounded_search_json  # type: ignore
+        from app.services.research_llm import grounded_search_json  # type: ignore
     except ImportError:
         logger.info("news_web: llm_client not yet available; skipping")
         snapshot_id = await record_snapshot(

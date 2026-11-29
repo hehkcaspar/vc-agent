@@ -42,6 +42,9 @@ dist-ssr/
 *.swo
 *~
 
+# Firebase CLI local cache
+.firebase/
+
 # Claude Code local state
 .claude/
 

@@ -19,7 +19,6 @@ from typing import Any
 
 import pytest
 
-from app.services.academic.llm_client import _byte_to_char_index
 from app.services.grounded_extraction import (
     LedgerStorage,
     apply_url_fallback,
@@ -28,59 +27,6 @@ from app.services.grounded_extraction import (
 )
 from app.services.grounded_extraction.item_verification import VerifyResult
 from app.services.grounded_extraction.storage import noop_tombstone
-
-
-# ── byte→char index converter (covers the CJK / en-dash bug) ─────────
-
-
-def test_byte_to_char_ascii_identity():
-    text = "hello world"
-    assert _byte_to_char_index(text, 0) == 0
-    assert _byte_to_char_index(text, 5) == 5
-    assert _byte_to_char_index(text, 11) == 11
-
-
-def test_byte_to_char_endash_offset():
-    # The Euro 2024 case that proved indices are byte offsets:
-    # text contains an en-dash (3 bytes, 1 char). end_index reported by
-    # the API was len(text)+2 — only matches if interpreted as bytes.
-    text = "Spain won 2–1"  # 13 chars, 15 bytes
-    assert len(text) == 13
-    assert len(text.encode("utf-8")) == 15
-    # Byte index at end-of-text == char len(text)
-    assert _byte_to_char_index(text, 15) == 13
-    # Byte 11 is right after the en-dash (which spans bytes 10..12)
-    # text[0:9] = "Spain won "
-    # text[9] = "2", text[10] = "–" (3 bytes), text[11] = "1"
-    assert _byte_to_char_index(text, 13) == 11  # after "2" + en-dash
-
-
-def test_byte_to_char_cjk():
-    # 赛 = 3 bytes, 源 = 3 bytes
-    text = "赛源 ai"
-    assert len(text) == 5
-    assert len(text.encode("utf-8")) == 9
-    assert _byte_to_char_index(text, 0) == 0
-    assert _byte_to_char_index(text, 3) == 1   # after 赛
-    assert _byte_to_char_index(text, 6) == 2   # after 赛源
-    assert _byte_to_char_index(text, 7) == 3   # after 赛源 + space
-    assert _byte_to_char_index(text, 9) == 5   # end
-
-
-def test_byte_to_char_mid_codepoint_rounds_down():
-    # If the API ever hands us an index landing mid-multibyte
-    # sequence, we round down to the previous valid boundary.
-    text = "赛源"  # 6 bytes
-    # Byte 1 lands inside the first 3-byte 赛; should round down to 0.
-    assert _byte_to_char_index(text, 1) == 0
-    # Byte 4 lands inside the second 3-byte 源; should round down to 1.
-    assert _byte_to_char_index(text, 4) == 1
-
-
-def test_byte_to_char_overflow_clamps():
-    text = "abc"
-    # Byte index past end → return len(text)
-    assert _byte_to_char_index(text, 100) == 3
 
 
 # ── LedgerStorage dataclass semantics ────────────────────────────────
@@ -195,76 +141,25 @@ def test_verify_result_subject_match_carries_through():
 # stopped Override Co's wrong-subject collisions from leaking through.
 
 
-def test_verify_item_forces_unconfirmed_on_subject_mismatch(monkeypatch):
-    """Smoke test of the parse-time defence-in-depth without making
-    a real network call. Mocks ``genai_client`` to return a response
-    where the model said verdict=confirmed but subject_match=False;
-    verify_item should override to verdict=unconfirmed."""
-    from unittest.mock import AsyncMock, MagicMock
+@pytest.mark.parametrize("subject_match,expected", [(False, "unconfirmed"), (True, "confirmed")])
+def test_verify_item_requires_subject_match(monkeypatch, subject_match, expected):
+    from app.services.grounded_extraction import item_verification as verification
 
-    fake_resp = MagicMock()
-    fake_resp.text = json.dumps({
-        "verdict": "confirmed",
-        "subject_match": False,
-        "category_correct": True,
-        "evidence": "story is about a different entity sharing the name",
-    })
-    fake_resp.candidates = []  # no grounding chunks needed for this test
+    url = "https://example.org/primary"
 
-    fake_client = MagicMock()
-    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_resp)
+    async def structured(_prompt, schema):
+        return schema(
+            verdict="confirmed", subject_match=subject_match, category_correct=True,
+            authoritative_url=url, suggested_category="", correction_note="", evidence="test evidence",
+        ), [url]
 
-    monkeypatch.setattr(
-        "app.services.grounded_extraction.item_verification.genai_client",
-        lambda: fake_client,
-    )
-
-    from app.services.grounded_extraction.item_verification import verify_item
-
-    async def _run():
-        return await verify_item(
-            {"title": "fake story"},
-            context="A real company at HQ X with founders Y and Z",
-            source_category="news",
-        )
-    vr = asyncio.run(_run())
-
-    assert vr.verdict == "unconfirmed"
-    assert vr.subject_match is False
-    assert "different entity" in vr.evidence
-
-
-def test_verify_item_keeps_confirmed_when_subject_matches(monkeypatch):
-    from unittest.mock import AsyncMock, MagicMock
-
-    fake_resp = MagicMock()
-    fake_resp.text = json.dumps({
-        "verdict": "confirmed",
-        "subject_match": True,
-        "category_correct": True,
-        "evidence": "matches",
-    })
-    fake_resp.candidates = []
-
-    fake_client = MagicMock()
-    fake_client.aio.models.generate_content = AsyncMock(return_value=fake_resp)
-
-    monkeypatch.setattr(
-        "app.services.grounded_extraction.item_verification.genai_client",
-        lambda: fake_client,
-    )
-
-    from app.services.grounded_extraction.item_verification import verify_item
-
-    async def _run():
-        return await verify_item(
-            {"title": "real story"},
-            context="ctx",
-            source_category="news",
-        )
-    vr = asyncio.run(_run())
-    assert vr.verdict == "confirmed"
-    assert vr.subject_match is True
+    monkeypatch.setattr(verification, "grounded_structured", structured)
+    result = asyncio.run(verification.verify_item(
+        {"title": "Synthetic story"}, context="Synthetic entity", source_category="news"
+    ))
+    assert result.verdict == expected
+    assert result.subject_match == subject_match
+    assert result.authoritative_url == url
 
 
 # ── refine_jsonl orchestrator (with a fake LedgerStorage) ────────────

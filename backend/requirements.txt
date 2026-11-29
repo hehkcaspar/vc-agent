@@ -3,20 +3,23 @@ uvicorn[standard]>=0.32.0,<0.35.0
 # 2.0.25 (and other early 2.0.x) crash on Python 3.13 at import:
 # AssertionError: SQLCoreOperations ... TypingOnly ... __static_attributes__, __firstlineno__
 sqlalchemy[asyncio]==2.0.48
+# Local-dev SQLite driver. Production uses Postgres via the two drivers below.
 aiosqlite==0.19.0
+# Postgres drivers: asyncpg for the async engine (main + academic DBs),
+# psycopg[binary] for the sync engine consumed by LangChain workspace tools.
+asyncpg==0.30.0
+psycopg[binary]==3.2.4
 python-multipart==0.0.6
 # 2.5.x on Python 3.13/Windows often has no pydantic-core wheel → sdist build needs Rust/Cargo.
 pydantic==2.12.5
 pydantic-settings==2.10.1
 python-dotenv==1.2.2
 aiofiles==23.2.1
-google-genai>=1.56.0,<2.0.0
-google-cloud-storage>=2.19.0,<4.0.0
-# LangChain Deep Agents (chat harness); pins verified for Python 3.13 on Windows
-deepagents==0.4.12
 langchain==1.2.13
 langchain-core==1.2.22
-langchain-google-genai==4.2.1
+openai==2.30.0
+azure-identity>=1.25.0,<2.0.0
+aiohttp>=3.12.0,<4.0.0
 langchain-openai==1.1.12
 pypdf>=6.0.0
 pytest>=8.0.0

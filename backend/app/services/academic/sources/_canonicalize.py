@@ -10,7 +10,7 @@ rule-based ``_patent_key`` dedup — patent numbers are strong
 identifiers and the marginal value of an LLM call here is low.
 
 The pass is SKIPPED when either side is empty (nothing to match
-against). Uses Flash (``settings.ACADEMIC_GEMINI_MODEL``) for cost /
+against). Uses Flash (``the configured Azure deployment``) for cost /
 latency.
 """
 
@@ -20,7 +20,7 @@ import logging
 from typing import Any, Callable
 
 from ....config import settings
-from ..llm_client import generate_structured
+from app.services.research_llm import generate_structured
 from ..schemas import CanonResult
 
 logger = logging.getLogger(__name__)
@@ -206,7 +206,6 @@ async def canonicalize_candidates(
 
     try:
         result = await generate_structured(
-            model=model or settings.ACADEMIC_GEMINI_MODEL,
             prompt_parts=[prompt],
             response_schema=CanonResult,
         )

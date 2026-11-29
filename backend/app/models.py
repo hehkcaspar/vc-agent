@@ -58,9 +58,9 @@ class ConversationSession(Base):
     created_at = Column(UtcDateTime, default=utc_now)
     updated_at = Column(UtcDateTime, default=utc_now, onupdate=utc_now)
 
-    # Gemini Interactions API chain bookmark
-    last_gemini_interaction_id = Column(String, nullable=True)
-    last_gemini_interaction_at = Column(UtcDateTime, nullable=True)
+    # Stored Responses API chain bookmark
+    last_response_id = Column(String, nullable=True)
+    last_response_at = Column(UtcDateTime, nullable=True)
 
     entity = relationship("Entity", back_populates="chat_sessions")
     messages = relationship(
@@ -70,13 +70,13 @@ class ConversationSession(Base):
     )
 
     @property
-    def has_gemini_chain(self) -> bool:
-        """Whether this session has a valid (non-expired) Gemini Interactions API chain."""
-        if not self.last_gemini_interaction_id or not self.last_gemini_interaction_at:
+    def has_chain(self) -> bool:
+        """Whether this session has a valid (non-expired) Responses API chain."""
+        if not self.last_response_id or not self.last_response_at:
             return False
         from app.config import settings
-        age = (utc_now() - self.last_gemini_interaction_at).days
-        return age < settings.GEMINI_INTERACTION_TTL_DAYS
+        age = (utc_now() - self.last_response_at).days
+        return age < settings.AZURE_OPENAI_RESPONSE_TTL_DAYS
 
 
 class ConversationMessage(Base):
@@ -86,7 +86,6 @@ class ConversationMessage(Base):
     session_id = Column(String, ForeignKey("conversation_sessions.id"), nullable=False)
     role = Column(String, nullable=False)  # user, assistant, system
     content = Column(Text, nullable=False)
-    model_profile_id = Column(String, nullable=True)   # "gemini_google" | "kimi_moonshot"
     node_ids_json = Column(Text, nullable=True)         # JSON array of attached workspace node IDs
     created_at = Column(UtcDateTime, default=utc_now)
 
@@ -94,7 +93,7 @@ class ConversationMessage(Base):
 
 
 class ChatCompletionJob(Base):
-    """Background deep-agent chat run; client polls for step_detail and completion."""
+    """Background chat or preset run with progress and a persisted reply."""
 
     __tablename__ = "chat_completion_jobs"
 
@@ -113,10 +112,9 @@ class ChatCompletionJob(Base):
     tool_trace_json = Column(Text, nullable=True)
 
     node_ids_json = Column(Text, nullable=False, default="[]")
-    model_profile_id = Column(String, nullable=True)
     harness_extras = Column(Text, nullable=False)
 
-    # "react" | "deep_agent". Determines which agent factory the job worker uses.
+    # "one_shot" | "react". Older rows can still contain "deep_agent".
     agent_mode = Column(String, nullable=True, default="react")
 
     # When non-null, this row is a preset shortcut run (Red Team etc.) and the
@@ -174,10 +172,16 @@ class WorkspaceNode(Base):
     entity = relationship("Entity", back_populates="workspace_nodes")
 
     __table_args__ = (
+        # Partial unique index — active nodes only; soft-deleted rows are
+        # exempt from the uniqueness constraint so a new node can reuse the
+        # same path. The dialect-prefixed kwargs let the same table work on
+        # both SQLite (local dev) and Postgres (production); SQLAlchemy picks
+        # whichever matches the active dialect.
         Index(
             "uq_entity_path", "entity_id", "path",
             unique=True,
             sqlite_where=text("deleted_at IS NULL"),
+            postgresql_where=text("deleted_at IS NULL"),
         ),
         Index("ix_workspace_parent", "entity_id", "parent_id"),
     )

@@ -1,33 +1,20 @@
-"""Per-scholar interactive chat via the Gemini Interactions API.
-
-Path 3 from Concept 8. Unlike the scoring/classifier paths, chat is
-**agentic**: the model can call a small set of scholar-scoped
-functions to read the fact store, trigger refreshes, and log
-notes/events. The loop is client-driven per the Interactions API
-spec: we send input → model emits `function_call` outputs → we
-execute locally → we send `function_result` back with the previous
-interaction id → repeat until the model returns only text.
-
-Server-side session state is carried via `previous_interaction_id` —
-each user turn starts from the last interaction id we persisted for
-the session, and at the end we store the id of the LAST interaction
-in the loop so the next user message continues the chain.
-"""
-
+"""Scholar chat through Azure Responses with scholar-scoped tools."""
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, cast
+
+from openai import OpenAIError
+from openai.types.responses import ResponseFunctionToolCall, ResponseInputParam, ToolParam
+
+from app.config import settings
+from app.services.llm import LLMResponseError, open_llm
+from app.services.responses_chat import response_chain_expired, response_text
 
 from .fact_store import current_state
 from .file_utils import latest_record, read_records
-from .llm_client import (
-    extract_function_calls,
-    extract_interaction_text,
-    interactions_create,
-    parse_function_call_args,
-)
 from .refresh_dispatcher import trigger_refresh
 
 logger = logging.getLogger(__name__)
@@ -58,7 +45,7 @@ You have tools:
   note to events.jsonl. Use this for user corrections
   ("flag is actually dismissed", "phase is wrong", new info analyst
   shares). Keep titles short.
-- `google_search` (built-in) — for facts not in the fact store.
+- `web_search` (built-in) — for facts not in the fact store.
 
 Rules:
 - Ground every factual claim in fact-store data or grounded search.
@@ -72,6 +59,7 @@ Rules:
 _FUNCTION_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
+        "strict": False,
         "name": "read_fact_store",
         "description": (
             "Return the current snapshot of this scholar: profile, "
@@ -85,6 +73,7 @@ _FUNCTION_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "strict": False,
         "name": "read_dim_history",
         "description": (
             "Return the full JSONL history for one dimension "
@@ -111,6 +100,7 @@ _FUNCTION_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "strict": False,
         "name": "trigger_refresh",
         "description": (
             "Request a fresh run of a Layer 2 source fetcher. "
@@ -138,6 +128,7 @@ _FUNCTION_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "strict": False,
         "name": "log_event",
         "description": (
             "Append a note to the scholar's events.jsonl. Use for "
@@ -164,7 +155,7 @@ _FUNCTION_DECLARATIONS: list[dict[str, Any]] = [
             "required": ["event_type", "title"],
         },
     },
-    {"type": "google_search"},
+    {"type": "web_search"},
 ]
 
 
@@ -251,148 +242,83 @@ _TOOL_DISPATCH = {
 }
 
 
-async def _execute_function_call(scholar_id: str, call: Any) -> Any:
-    name = getattr(call, "name", None) or ""
-    args = parse_function_call_args(call)
-    fn = _TOOL_DISPATCH.get(name)
+async def _execute_function_call(scholar_id: str, call: ResponseFunctionToolCall) -> Any:
+    fn = _TOOL_DISPATCH.get(call.name)
     if fn is None:
-        return {"ok": False, "error": f"unknown tool '{name}'"}
+        return {"ok": False, "error": f"unknown tool '{call.name}'"}
+    try:
+        args = json.loads(call.arguments)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "arguments must be a JSON object"}
+    if not isinstance(args, dict):
+        return {"ok": False, "error": "arguments must be a JSON object"}
     try:
         return await fn(scholar_id, args)
-    except Exception as e:
-        logger.exception("scholar_chat: tool %s failed", name)
-        return {"ok": False, "error": str(e)}
-
-
-# ── Public entry point ───────────────────────────────────────────────
-
-
-def _is_stale_interaction_error(err: Exception) -> bool:
-    """Heuristic: did the server reject our `previous_interaction_id`?
-
-    Gemini uses different messages depending on the failure mode:
-      - retention expiry: 'interaction not found' / 404
-      - bogus id shape: 'Request contains an invalid argument.' / 400
-    Callers also treat ANY initial-turn failure as stale when a
-    previous_interaction_id was supplied — the retry cost is one
-    extra call and it almost always indicates the chain is gone.
-    """
-    msg = str(err).lower()
-    return (
-        "previous_interaction" in msg
-        or "interaction not found" in msg
-        or "invalid argument" in msg
-        or ("404" in msg and "interaction" in msg)
-    )
+    except Exception:
+        logger.exception("scholar_chat: tool %s failed", call.name)
+        return {"ok": False, "error": "Scholar tool failed."}
 
 
 async def send_chat_turn(
     scholar_id: str,
     user_message: str,
     *,
-    previous_interaction_id: str | None = None,
-    model: str | None = None,
-) -> tuple[str, str]:
-    """Run one user turn through the agentic Interactions API loop.
-
-    Returns (reply_text, new_interaction_id). The returned id is the
-    id of the LAST interaction in the loop — store it on the session
-    row and pass it as `previous_interaction_id` on the next user
-    turn.
-    """
-    from ...config import settings
-
-    model_id = model or settings.ACADEMIC_GEMINI_MODEL
-    system_instruction = _CHAT_SYSTEM_PROMPT_TEMPLATE.format(
-        scholar_id=scholar_id
-    )
-
-    # Initial create with previous_interaction_id (if any). If the
-    # server has forgotten that chain (retention expiry) or rejects
-    # the id, restart without it so the session recovers cleanly.
-    # We fail fast on the first attempt (max_attempts=1) so the
-    # fallback kicks in immediately instead of burning retries on a
-    # known-fatal input error.
-    if previous_interaction_id:
+    previous_response_id: str | None = None,
+    history: Sequence[tuple[str, str]] = (),
+) -> tuple[str, str | None]:
+    """Run one turn, including tool results in their request order."""
+    instructions = _CHAT_SYSTEM_PROMPT_TEMPLATE.format(scholar_id=scholar_id)
+    store = settings.AZURE_OPENAI_RESPONSE_TTL_DAYS > 0
+    turn = cast(ResponseInputParam, [{"role": "user", "content": user_message}])
+    fresh_input: ResponseInputParam = [
+        {"role": "assistant" if role == "assistant" else "user", "content": content}
+        for role, content in history
+    ]
+    fresh_input.extend(turn)
+    inputs = turn if previous_response_id else fresh_input
+    options = {"instructions": instructions, "tools": _FUNCTION_DECLARATIONS}
+    async with open_llm() as client:
         try:
-            last_interaction = await interactions_create(
-                model=model_id,
-                input=user_message,
-                previous_interaction_id=previous_interaction_id,
-                system_instruction=system_instruction,
-                tools=_FUNCTION_DECLARATIONS,
-                max_attempts=1,
+            response = await client.create(
+                inputs, previous_response_id=previous_response_id,
+                store=store, include=["reasoning.encrypted_content"], **options,
             )
-        except Exception as e:
-            if not _is_stale_interaction_error(e):
+        except OpenAIError as exc:
+            if not previous_response_id or not response_chain_expired(exc):
                 raise
-            logger.warning(
-                "scholar_chat: previous_interaction_id stale for %s (%s); restarting chain",
-                scholar_id,
-                e,
-            )
-            last_interaction = await interactions_create(
-                model=model_id,
-                input=user_message,
-                previous_interaction_id=None,
-                system_instruction=system_instruction,
-                tools=_FUNCTION_DECLARATIONS,
-            )
-    else:
-        last_interaction = await interactions_create(
-            model=model_id,
-            input=user_message,
-            previous_interaction_id=None,
-            system_instruction=system_instruction,
-            tools=_FUNCTION_DECLARATIONS,
-        )
-
-    # Agentic loop: keep dispatching function_calls until the model
-    # returns a turn with only text (or we hit the safety cap).
-    #
-    # NOTE on batching: the docs show per-call sequential create()
-    # calls, but `input` is typed as an array and Gemini 3 can return
-    # multiple function_calls in one turn (parallel calls). We batch
-    # all function_results into a single follow-up — structurally
-    # valid per the input-array type and dramatically reduces
-    # round-trips for parallel calls.
-    for _ in range(_MAX_TOOL_ITERATIONS):
-        calls = extract_function_calls(last_interaction)
-        if not calls:
-            break
-
-        function_results: list[dict[str, Any]] = []
-        for call in calls:
-            result = await _execute_function_call(scholar_id, call)
-            # Interactions API function_result validator rejects
-            # nested empty lists ("field X has an empty value"). Docs
-            # explicitly list "string (like stringified JSON)" as a
-            # supported shape, so we always stringify — one format,
-            # no validator surprises.
-            result_payload = json.dumps(result, ensure_ascii=False, default=str)
-            function_results.append(
-                {
-                    "type": "function_result",
-                    "name": getattr(call, "name", None) or "",
-                    "call_id": getattr(call, "id", None) or "",
-                    "result": result_payload,
-                }
+            previous_response_id = None
+            inputs = fresh_input
+            response = await client.create(
+                inputs, store=store, include=["reasoning.encrypted_content"], **options,
             )
 
-        last_interaction = await interactions_create(
-            model=model_id,
-            input=function_results,
-            previous_interaction_id=getattr(last_interaction, "id", None),
-            system_instruction=system_instruction,
-            tools=_FUNCTION_DECLARATIONS,
-        )
-    else:
-        logger.warning(
-            "scholar_chat: hit tool iteration cap (%d) for %s",
-            _MAX_TOOL_ITERATIONS,
-            scholar_id,
-        )
+        for _ in range(_MAX_TOOL_ITERATIONS):
+            calls = [item for item in response.output if item.type == "function_call"]
+            if not calls:
+                return response_text(response), response.id if store else None
 
-    reply = extract_interaction_text(last_interaction) or "(no reply)"
-    new_id = getattr(last_interaction, "id", None) or ""
-    return reply, new_id
+            results: ResponseInputParam = []
+            for call in calls:
+                result = await _execute_function_call(scholar_id, call)
+                results.append({
+                    "type": "function_call_output", "call_id": call.call_id,
+                    "output": json.dumps(result, ensure_ascii=False, default=str),
+                })
+
+            if store:
+                # The stored response preserves the full ordered output,
+                # including reasoning, when the tool results are submitted.
+                previous_response_id = response.id
+                inputs = results
+            else:
+                replay = [item.model_dump(exclude_none=True) for item in response.output]
+                inputs.extend(cast(ResponseInputParam, replay))
+                inputs.extend(results)
+            response = await client.create(
+                inputs, previous_response_id=previous_response_id,
+                store=store, include=["reasoning.encrypted_content"], **options,
+            )
+
+        if not any(item.type == "function_call" for item in response.output):
+            return response_text(response), response.id if store else None
+        raise LLMResponseError("Scholar chat exceeded the tool-call iteration limit.")

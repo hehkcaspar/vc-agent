@@ -4,7 +4,6 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Plus, Trash2, ArrowUp, ChevronDown, FileText, ArrowUpRight, Square } from 'lucide-react';
 import { Modal } from './ui/Modal';
-import { useChatModelProfile } from '../context/ChatModelProfileContext';
 import { parseDeliverableCardMessage } from '../lib/chatArtifactCard';
 import {
   CLI_SPINNER_DOTS_FRAMES,
@@ -13,12 +12,7 @@ import {
 import { api } from '../services/api';
 import { ONE_SHOT_MAX_FILES } from '../lib/chatLimits';
 import { formatMessageTime } from '../lib/relativeTime';
-import type { ChatMessage, ChatSession, ChatModelProfileId, DeliverableCardPayload, PresetInfo, AgentMode } from '../types';
-
-const MODEL_OPTIONS: { value: ChatModelProfileId; label: string }[] = [
-  { value: 'gemini_google', label: 'Gemini' },
-  // { value: 'kimi_moonshot', label: 'Kimi' },  // disabled — will re-enable after Kimi Files API integration
-];
+import type { ChatMessage, ChatSession, DeliverableCardPayload, PresetInfo, AgentMode } from '../types';
 
 function formatSessionTimestamp(iso: string): string {
   try {
@@ -78,7 +72,6 @@ export function EntityConversation({
   onAgentModeChange,
   onEntityChanged,
 }: EntityConversationProps) {
-  const { profileId, setProfileId } = useChatModelProfile();
   const [searchParams, setSearchParams] = useSearchParams();
   const urlChatSessionId = searchParams.get('chat');
   const sessionIdRef = useRef<string | null>(null);
@@ -110,8 +103,6 @@ export function EntityConversation({
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null);
   const [spinnerFrame, setSpinnerFrame] = useState(0);
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const [showModelSwapConfirm, setShowModelSwapConfirm] = useState(false);
-  const pendingModelRef = useRef<ChatModelProfileId | null>(null);
 
   const toggleAgentMode = useCallback(() => {
     setAgentMode((cur) => {
@@ -489,7 +480,6 @@ export function EntityConversation({
       const out = await api.chat.postMessage(entityId, sessionId, {
         text,
         node_ids: Array.from(selectedNodeIds),
-        model_profile_id: profileId,
         agent_mode: agentMode,
       });
       if (out.kind === 'accepted') {
@@ -498,7 +488,7 @@ export function EntityConversation({
         setAgentStatus('Queued…');
         const detail = await api.chat.getSession(entityId, sessionId);
         setMessages(detail.messages);
-        // Update session in list (has_gemini_chain may have changed)
+        // Update session in list (has_chain may have changed)
         setSessions((prev) =>
           prev.map((s) => (s.id === sessionId ? detail.session : s))
         );
@@ -543,22 +533,6 @@ export function EntityConversation({
     }
   };
 
-  /** Gate model changes: warn when switching away from Gemini with an active chain. */
-  const handleModelChange = (next: ChatModelProfileId) => {
-    if (next === profileId) return;
-    const currentSession = sessions.find((s) => s.id === sessionId);
-    if (
-      next === 'kimi_moonshot' &&
-      !chatAgentOn &&
-      currentSession?.has_gemini_chain
-    ) {
-      pendingModelRef.current = next;
-      setShowModelSwapConfirm(true);
-      return;
-    }
-    setProfileId(next);
-  };
-
   const handleRunPreset = async (presetId: string) => {
     setError(null);
     setBusy(true);
@@ -567,7 +541,6 @@ export function EntityConversation({
       const res = await api.chat.runPreset(entityId, presetId, {
         node_ids: Array.from(selectedNodeIds),
         session_id: sessionId ?? undefined,
-        model_profile_id: profileId,
         agent_mode: agentMode,
       });
       if (res.kind === 'accepted') {
@@ -827,18 +800,6 @@ export function EntityConversation({
                   >Agent</button>
                   <span className="agent-toggle__thumb" />
                 </div>
-                <label className="entity-conversation-model-pill" title="LLM used for this chat">
-                  <select
-                    className="entity-conversation-model-select"
-                    value={profileId}
-                    onChange={(e) => handleModelChange(e.target.value as ChatModelProfileId)}
-                    disabled={busy || agentActiveHere}
-                  >
-                    {MODEL_OPTIONS.map((o) => (
-                      <option key={o.value} value={o.value}>{o.label}</option>
-                    ))}
-                  </select>
-                </label>
               </div>
               <div className="entity-conversation-compose-toolbar-right">
                 {busy || agentActiveHere ? (
@@ -924,50 +885,6 @@ export function EntityConversation({
                   {deletingSessionId ? 'Deleting…' : 'Delete forever'}
                 </button>
               )}
-            </div>
-        </Modal>
-      )}
-      {showModelSwapConfirm && (
-        <Modal
-          isOpen
-          onClose={() => {
-            setShowModelSwapConfirm(false);
-            pendingModelRef.current = null;
-          }}
-          size="narrow"
-          title="Switch to Kimi?"
-          ariaLabel="Switch model"
-          className="entity-chat-delete-modal"
-        >
-            <div className="modal-body">
-              <p>
-                This will end the current Gemini session. Multimodal context (images, PDFs)
-                from earlier turns will be permanently lost. Text history is preserved.
-              </p>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => {
-                  setShowModelSwapConfirm(false);
-                  pendingModelRef.current = null;
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="entity-chat-delete-confirm entity-chat-delete-confirm--danger"
-                onClick={() => {
-                  setShowModelSwapConfirm(false);
-                  const next = pendingModelRef.current;
-                  pendingModelRef.current = null;
-                  if (next) setProfileId(next);
-                }}
-              >
-                Switch
-              </button>
             </div>
         </Modal>
       )}

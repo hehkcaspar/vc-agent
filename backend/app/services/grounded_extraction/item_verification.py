@@ -1,45 +1,29 @@
-"""Per-item grounded-search verification.
-
-Given one item emitted by a source's grounded search, run an
-independent grounded-search call (``gemini-3.1-flash-lite-preview``)
-that focuses on THAT item only. Returns:
-
-    - verdict:              confirmed | partial | unconfirmed
-    - subject_match:        whether the search result is about the SAME
-                            entity as in SUBJECT CONTEXT (vs. a name-
-                            sharing different entity)
-    - authoritative_url:    best URL from grounding chunks (vertex redirect)
-    - category_correct:     whether the item really belongs to its source
-                            category (e.g. a "patent" that's actually a paper)
-    - correction_note:      one-sentence explanation when category is wrong
-    - evidence:             one-sentence summary of what search turned up
-
-Pure: one grounded search call, no side effects. Callers compose this
-with the triage function to decide keep/drop, and with the url_fallback
-module to finalize the URL.
-"""
+"""Verify a single grounded item against sources consulted by Azure web search."""
 from __future__ import annotations
 
-import json
 import logging
-import re
-from typing import Any
+from typing import Any, Literal
 
-from google.genai import types
 from pydantic import BaseModel
 
-from app.services.academic.llm_client import genai_client
+from app.services.llm import LLMContentFilteredError
+from app.services.research_llm import grounded_structured
 
 logger = logging.getLogger(__name__)
 
-# Light, fast, and explicitly grounded — we never want it answering
-# from memory alone.
-DEFAULT_VERIFY_MODEL = "gemini-3.1-flash-lite-preview"
+class _Judgment(BaseModel):
+    verdict: Literal["confirmed", "partial", "unconfirmed"]
+    authoritative_url: str
+    category_correct: bool
+    subject_match: bool
+    suggested_category: str
+    correction_note: str
+    evidence: str
 
 
 class VerifyResult(BaseModel):
     verdict: str = "unconfirmed"          # confirmed | partial | unconfirmed
-    authoritative_url: str = ""           # from grounding chunks, vertex redirect
+    authoritative_url: str = ""           # quoted consulted URL
     category_correct: bool = True
     # Did the search result describe the SAME ENTITY as in SUBJECT
     # CONTEXT (vs. a different entity sharing the name)? Defaults True
@@ -55,7 +39,7 @@ class VerifyResult(BaseModel):
     suggested_category: str = ""
     correction_note: str = ""
     evidence: str = ""
-    # Grounding chunk URLs (vertex redirects); first is the authoritative_url.
+    # Ordered URLs returned by the provider as consulted sources.
     grounding_urls: list[str] = []
     # True when the call itself failed (network, parse, etc.). Callers
     # should treat this as "unconfirmed" but not tombstone — it's flaky,
@@ -64,7 +48,7 @@ class VerifyResult(BaseModel):
 
 
 _PROMPT = (
-    "You MUST use Google Search to verify ONE specific item. Do NOT rely "
+    "You MUST use web search to verify ONE specific item. Do NOT rely "
     "on training-data memory alone — ground every claim in the search "
     "results you retrieve.\n\n"
     "SUBJECT CONTEXT: {context}\n\n"
@@ -153,7 +137,6 @@ async def verify_item(
     *,
     context: str,
     source_category: str,
-    model: str = DEFAULT_VERIFY_MODEL,
 ) -> VerifyResult:
     """Run one grounded-search verification for one item."""
     title = item.get("title") or item.get("name") or item.get("claim") or ""
@@ -176,76 +159,28 @@ async def verify_item(
     )
 
     try:
-        client = genai_client()
-        config = types.GenerateContentConfig(
-            tools=[types.Tool(google_search=types.GoogleSearch())],
-        )
-        resp = await client.aio.models.generate_content(
-            model=model,
-            contents=[{"role": "user", "parts": [{"text": prompt}]}],
-            config=config,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("verify_item: API call failed (%s)", exc)
-        return VerifyResult(verdict="unconfirmed", error=str(exc))
+        judgment, sources = await grounded_structured(prompt, _Judgment)
+    except LLMContentFilteredError:
+        raise
+    except Exception as exc:
+        logger.warning("Web verification failed (%s)", type(exc).__name__)
+        return VerifyResult(error="Azure OpenAI web verification failed.")
 
-    text = getattr(resp, "text", None) or ""
-    parsed: dict[str, Any] = {}
-    m = re.search(r"\{[\s\S]*\}", text)
-    if m:
-        try:
-            parsed = json.loads(m.group(0))
-        except json.JSONDecodeError:
-            logger.debug("verify_item: JSON parse failed: %s", text[:200])
-
-    grounding_urls = _extract_grounding_urls(resp)
-
-    # Defence-in-depth: if the model marked subject_match=False but
-    # forgot to flip the verdict to unconfirmed (sometimes the LLM
-    # says "confirmed" because the story exists, even though it
-    # acknowledged the subject doesn't match), force unconfirmed here.
-    raw_verdict = (parsed.get("verdict") or "").strip().lower() or "unconfirmed"
-    raw_subject_match = bool(parsed.get("subject_match", True))
-    final_verdict = raw_verdict
-    if not raw_subject_match and raw_verdict == "confirmed":
-        final_verdict = "unconfirmed"
-        logger.info(
-            "verify_item: forced verdict→unconfirmed (subject_match=False) "
-            "for title=%r",
-            (item.get("title") or item.get("name") or item.get("claim") or "")[:80],
-        )
-
+    verdict = judgment.verdict if judgment.subject_match else "unconfirmed"
+    url = judgment.authoritative_url.strip()
+    if url not in sources:
+        url = ""
     return VerifyResult(
-        verdict=final_verdict,
-        authoritative_url=(
-            grounding_urls[0]
-            if grounding_urls
-            else (parsed.get("authoritative_url") or "").strip()
-        ),
-        subject_match=raw_subject_match,
-        category_correct=bool(parsed.get("category_correct", True)),
-        suggested_category=(
-            (parsed.get("suggested_category") or "").strip().lower()
-        ),
-        correction_note=(parsed.get("correction_note") or "").strip(),
-        evidence=(parsed.get("evidence") or "").strip(),
-        grounding_urls=grounding_urls,
+        verdict=verdict,
+        authoritative_url=url,
+        subject_match=judgment.subject_match,
+        category_correct=judgment.category_correct,
+        suggested_category=judgment.suggested_category.strip().lower(),
+        correction_note=judgment.correction_note.strip(),
+        evidence=judgment.evidence.strip(),
+        grounding_urls=sources,
+        error="The verdict lacks a consulted authoritative URL." if verdict != "unconfirmed" and not url else "",
     )
 
 
-def _extract_grounding_urls(response: Any) -> list[str]:
-    out: list[str] = []
-    cands = getattr(response, "candidates", None) or []
-    if not cands:
-        return out
-    gm = getattr(cands[0], "grounding_metadata", None)
-    if gm is None:
-        return out
-    for ch in getattr(gm, "grounding_chunks", None) or []:
-        w = getattr(ch, "web", None)
-        if w and getattr(w, "uri", ""):
-            out.append(w.uri)
-    return out
-
-
-__all__ = ["verify_item", "VerifyResult", "DEFAULT_VERIFY_MODEL"]
+__all__ = ["verify_item", "VerifyResult"]

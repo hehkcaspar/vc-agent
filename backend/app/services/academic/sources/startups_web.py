@@ -1,4 +1,4 @@
-"""Layer 2 source — scholar-founded startups via Gemini grounded search.
+"""Layer 2 source — scholar-founded startups via Azure web search.
 
 Uses Path 2 (single-shot with google_search tool) to discover ventures,
 Path 1 (generate_structured) to filter for commercial relevance, and
@@ -157,7 +157,7 @@ async def _filter_ventures(
         return []
 
     from ....config import settings
-    from ..llm_client import generate_structured
+    from app.services.research_llm import generate_structured
     from ..schemas import NewsFilterResult
 
     affiliation_clause = f" at {affiliation}" if affiliation else ""
@@ -175,7 +175,6 @@ async def _filter_ventures(
     )
 
     result = await generate_structured(
-        model=settings.ACADEMIC_GEMINI_MODEL,
         prompt_parts=[prompt],
         response_schema=NewsFilterResult,
     )
@@ -242,7 +241,7 @@ async def run(
         mode_used = "incremental"
 
     try:
-        from ..llm_client import grounded_search_json  # type: ignore
+        from app.services.research_llm import grounded_search_json  # type: ignore
     except ImportError:
         logger.info("startups_web: llm_client not yet available; skipping")
         sid = await record_snapshot(

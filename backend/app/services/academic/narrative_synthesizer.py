@@ -14,7 +14,7 @@ import logging
 from .continuous_config import load_continuous_tasks
 from .fact_store import current_state
 from .file_utils import append_record, read_records
-from .llm_client import generate_structured
+from app.services.research_llm import generate_structured
 from .schemas import NarrativeReport
 
 logger = logging.getLogger(__name__)
@@ -82,7 +82,6 @@ async def run_narrative_synthesizer(scholar_id: str) -> dict:
 
     try:
         result = await generate_structured(
-            model=task.model,
             prompt_parts=[_PROMPT, state_block],
             response_schema=NarrativeReport,
         )

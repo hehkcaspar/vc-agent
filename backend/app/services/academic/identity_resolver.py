@@ -57,7 +57,7 @@ from .identity_verifier import (
     commit_label,
     is_rejected,
 )
-from .llm_client import generate_structured, grounded_generate_text
+from app.services.research_llm import generate_structured, grounded_generate_text
 from .orcid_client import fetch_orcid_fingerprint
 from .semantic_scholar import SemanticScholarService
 from .sources.google_scholar_stats import fetch_gs_profile, search_gs_by_papers
@@ -108,7 +108,7 @@ class ResolvedIdentity(BaseModel):
 
 _DISCOVERY_PROMPT = """\
 You are locating every credible public profile / identifier for an
-academic researcher. Use Google Search thoroughly. Return a
+academic researcher. Use web search thoroughly. Return a
 structured evidence summary in prose — do NOT output JSON.
 
 For each of the following, give the FULL URL you find and a one-line
@@ -579,7 +579,6 @@ async def resolve_identity(scholar_id: str) -> dict[str, Any]:
         try:
             dossier_text = await grounded_generate_text(
                 [_DISCOVERY_PROMPT, scholar_info],
-                model=settings.ACADEMIC_GEMINI_MODEL,
             )
         except Exception as e:
             logger.exception(
@@ -595,7 +594,6 @@ async def resolve_identity(scholar_id: str) -> dict[str, Any]:
         if dossier_text.strip():
             try:
                 resolved_llm = await generate_structured(
-                    model=settings.ACADEMIC_GEMINI_MODEL,
                     prompt_parts=[_SYNTHESIS_PROMPT, dossier_text],
                     response_schema=ResolvedIdentity,
                 )

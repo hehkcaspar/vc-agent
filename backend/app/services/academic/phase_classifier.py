@@ -1,7 +1,7 @@
 """Layer 3 non-scoring task — classify scholar into an R1-R4 phase.
 
 Two-pass pipeline (Concept 2):
-  1. **Discovery pass** — grounded Google Search to gather raw
+  1. **Discovery pass** — grounded web search to gather raw
      evidence about grants, awards, appointments, years since PhD,
      field cohort. Output is free-form text; we do NOT try to
      structure it here because Gemini's grounded-search mode cannot
@@ -24,7 +24,7 @@ import logging
 from .continuous_config import load_continuous_tasks
 from .fact_store import current_state
 from .file_utils import append_record, latest_record
-from .llm_client import generate_structured, grounded_generate_text
+from app.services.research_llm import generate_structured, grounded_generate_text
 from .schemas import PhaseClassificationResult
 
 logger = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 _DISCOVERY_PROMPT = """\
 You are researching an academic scholar to classify their career phase.
-Use Google Search to find concrete evidence for each of these items.
+Use web search to find concrete evidence for each of these items.
 Do NOT return JSON — write a structured evidence dossier in prose.
 
 Required evidence:
@@ -136,7 +136,6 @@ async def run_phase_classifier(scholar_id: str) -> dict:
     try:
         dossier_text = await grounded_generate_text(
             [_DISCOVERY_PROMPT, fact_block],
-            model=task.classifier_model,
         )
     except Exception as e:
         logger.exception("phase_classifier: discovery pass failed for %s", scholar_id)
@@ -149,7 +148,6 @@ async def run_phase_classifier(scholar_id: str) -> dict:
     # ── Pass 2 — typed synthesis (no tools) ──────────────────────
     try:
         result = await generate_structured(
-            model=task.classifier_model,
             prompt_parts=[_SYNTHESIS_PROMPT, dossier_text],
             response_schema=PhaseClassificationResult,
         )

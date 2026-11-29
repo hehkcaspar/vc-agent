@@ -2,7 +2,7 @@
 
 The Gemini calls are monkeypatched. The single-file metadata preprocess Gemini
 call (used by Pass 1 + sampling) and the synoptic Gemini calls (Pass 2, B1)
-both go through `generate_json_one_shot`, but live in different modules; we
+both go through Azure Responses, but live in different modules; we
 patch each at its import site.
 """
 
@@ -11,6 +11,9 @@ from __future__ import annotations
 import io
 import json
 import time
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -109,8 +112,8 @@ def test_new_entity_has_minimal_scaffold(client):
 def test_path_a_routes_loose_files_into_groups(client, monkeypatch):
     # Pass 1 returns canned extractions per file (always the same for this test).
     monkeypatch.setattr(
-        "app.services.metadata_preprocess_jobs.generate_json_one_shot",
-        lambda *a, **k: _make_extraction("Q4 financials", "spreadsheet_data"),
+        "app.services.metadata_preprocess_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=_make_extraction("Q4 financials", "spreadsheet_data"), model="test-deployment")),
     )
 
     entity_id = _create_entity(client, "Path A Co")
@@ -135,8 +138,8 @@ def test_path_a_routes_loose_files_into_groups(client, monkeypatch):
         ],
     }
     monkeypatch.setattr(
-        "app.services.inbox_processing_jobs.generate_json_one_shot",
-        lambda *a, **k: json.dumps(pass2_payload),
+        "app.services.inbox_processing_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=json.dumps(pass2_payload), model="test-deployment")),
     )
 
     r = client.post(f"/entities/{entity_id}/workspace/inbox/process")
@@ -174,8 +177,8 @@ def test_path_a_routes_loose_files_into_groups(client, monkeypatch):
 def test_path_a_disambiguates_filename_collisions_within_group(client, monkeypatch):
     """Two files with the same basename in one group must both land cleanly."""
     monkeypatch.setattr(
-        "app.services.metadata_preprocess_jobs.generate_json_one_shot",
-        lambda *a, **k: _make_extraction("memo doc", "memo"),
+        "app.services.metadata_preprocess_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=_make_extraction("memo doc", "memo"), model="test-deployment")),
     )
 
     entity_id = _create_entity(client, "Collide Co")
@@ -208,8 +211,8 @@ def test_path_a_disambiguates_filename_collisions_within_group(client, monkeypat
         "needs_triage": [],
     }
     monkeypatch.setattr(
-        "app.services.inbox_processing_jobs.generate_json_one_shot",
-        lambda *a, **k: json.dumps(pass2),
+        "app.services.inbox_processing_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=json.dumps(pass2), model="test-deployment")),
     )
 
     r = client.post(f"/entities/{entity_id}/workspace/inbox/process")
@@ -228,8 +231,8 @@ def test_path_a_surfaces_one_liner_as_description(client, monkeypatch):
     """The annotated tree builder shows metadata.description; verify Pass 1
     extraction's one_liner gets merged into that field."""
     monkeypatch.setattr(
-        "app.services.metadata_preprocess_jobs.generate_json_one_shot",
-        lambda *a, **k: _make_extraction("Q4 board deck v1", "presentation"),
+        "app.services.metadata_preprocess_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=_make_extraction("Q4 board deck v1", "presentation"), model="test-deployment")),
     )
 
     entity_id = _create_entity(client, "Desc Co")
@@ -243,8 +246,8 @@ def test_path_a_surfaces_one_liner_as_description(client, monkeypatch):
         "needs_triage": [],
     }
     monkeypatch.setattr(
-        "app.services.inbox_processing_jobs.generate_json_one_shot",
-        lambda *a, **k: json.dumps(pass2),
+        "app.services.inbox_processing_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=json.dumps(pass2), model="test-deployment")),
     )
     r = client.post(f"/entities/{entity_id}/workspace/inbox/process")
     _wait_done(client, entity_id, r.json()["job_id"])
@@ -256,8 +259,8 @@ def test_path_a_surfaces_one_liner_as_description(client, monkeypatch):
 def test_path_a_invalid_existing_folder_marks_triage(client, monkeypatch):
     """LLM proposing existing_folder outside the taxonomy must trigger triage."""
     monkeypatch.setattr(
-        "app.services.metadata_preprocess_jobs.generate_json_one_shot",
-        lambda *a, **k: _make_extraction("note", "memo"),
+        "app.services.metadata_preprocess_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=_make_extraction("note", "memo"), model="test-deployment")),
     )
     entity_id = _create_entity(client, "Bad Target Co")
     f1 = _upload_loose(client, entity_id, "note.txt", b"hi")
@@ -276,8 +279,8 @@ def test_path_a_invalid_existing_folder_marks_triage(client, monkeypatch):
         "needs_triage": [],
     }
     monkeypatch.setattr(
-        "app.services.inbox_processing_jobs.generate_json_one_shot",
-        lambda *a, **k: json.dumps(pass2),
+        "app.services.inbox_processing_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=json.dumps(pass2), model="test-deployment")),
     )
     r = client.post(f"/entities/{entity_id}/workspace/inbox/process")
     st = _wait_done(client, entity_id, r.json()["job_id"])
@@ -291,8 +294,8 @@ def test_path_a_invalid_existing_folder_marks_triage(client, monkeypatch):
 
 def test_path_a_joins_existing_subfolder(client, monkeypatch):
     monkeypatch.setattr(
-        "app.services.metadata_preprocess_jobs.generate_json_one_shot",
-        lambda *a, **k: _make_extraction("Series A SPA amendment", "legal"),
+        "app.services.metadata_preprocess_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=_make_extraction("Series A SPA amendment", "legal"), model="test-deployment")),
     )
 
     entity_id = _create_entity(client, "Join Co")
@@ -319,8 +322,8 @@ def test_path_a_joins_existing_subfolder(client, monkeypatch):
         "needs_triage": [],
     }
     monkeypatch.setattr(
-        "app.services.inbox_processing_jobs.generate_json_one_shot",
-        lambda *a, **k: json.dumps(pass2),
+        "app.services.inbox_processing_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=json.dumps(pass2), model="test-deployment")),
     )
 
     r = client.post(f"/entities/{entity_id}/workspace/inbox/process")
@@ -344,8 +347,8 @@ def test_path_b_place_whole(client, monkeypatch):
     # Per-file extraction shouldn't be called for place_whole (background only).
     # We still patch it as a safety net so any background calls don't hit the network.
     monkeypatch.setattr(
-        "app.services.metadata_preprocess_jobs.generate_json_one_shot",
-        lambda *a, **k: _make_extraction("doc", "legal"),
+        "app.services.metadata_preprocess_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=_make_extraction("doc", "legal"), model="test-deployment")),
     )
 
     entity_id = _create_entity(client, "Folder Co")
@@ -372,8 +375,8 @@ def test_path_b_place_whole(client, monkeypatch):
         "reason": "structure indicates Series A closing binder",
     }
     monkeypatch.setattr(
-        "app.services.inbox_processing_jobs.generate_json_one_shot",
-        lambda *a, **k: json.dumps(b1_decision),
+        "app.services.inbox_processing_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=json.dumps(b1_decision), model="test-deployment")),
     )
 
     r = client.post(f"/entities/{entity_id}/workspace/inbox/process")
@@ -399,8 +402,8 @@ def test_path_b_place_whole(client, monkeypatch):
 
 def test_path_b_unpack_flattens_to_inbox(client, monkeypatch):
     monkeypatch.setattr(
-        "app.services.metadata_preprocess_jobs.generate_json_one_shot",
-        lambda *a, **k: _make_extraction("doc", "other"),
+        "app.services.metadata_preprocess_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=_make_extraction("doc", "other"), model="test-deployment")),
     )
 
     entity_id = _create_entity(client, "Unpack Co")
@@ -424,8 +427,8 @@ def test_path_b_unpack_flattens_to_inbox(client, monkeypatch):
         "reason": "unrelated documents",
     }
     monkeypatch.setattr(
-        "app.services.inbox_processing_jobs.generate_json_one_shot",
-        lambda *a, **k: json.dumps(b1_decision),
+        "app.services.inbox_processing_jobs.run_chat_response",
+        AsyncMock(return_value=SimpleNamespace(output_text=json.dumps(b1_decision), model="test-deployment")),
     )
 
     r = client.post(f"/entities/{entity_id}/workspace/inbox/process")
@@ -462,3 +465,30 @@ def test_create_inbox_job_one_per_entity(client):
         assert jid1 == jid2
 
     asyncio.run(run())
+
+
+def test_shutdown_joins_inbox_metadata_extraction(monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from app.services.inbox_processing_jobs import _enqueue_background_extraction
+
+    started = Event()
+    finished = Event()
+
+    async def blocked_extraction(**_options):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(
+        "app.services.metadata_preprocess_jobs.run_chat_response", blocked_extraction,
+    )
+    with TestClient(app) as test_client:
+        entity_id = _create_entity(test_client, "Shutdown test")
+        node = _upload_loose(test_client, entity_id, "queued.txt", b"metadata")
+        test_client.portal.call(_enqueue_background_extraction, entity_id, [node["id"]])
+        assert started.wait(3)
+    assert finished.is_set()
