@@ -9,8 +9,8 @@ The two production databases and the `entities/`, `scholars/` and `config/` busi
 - **Current production:** [Azure Static Web Apps](https://calm-glacier-01d8add10.5.azurestaticapps.net/) serves revision `vcagent-production--0000002`. The [old Firebase URL](https://vc-agent-taihill.web.app/) returns an HTTP 302 redirect to Azure and preserves the path and query string.
 - **GCP cleanup completed on 2026-11-28 EST:** the owner approved early removal of Cloud Run, Cloud SQL and its backups, the application and Cloud Build buckets, Artifact Registry, the three Secret Manager entries and the old Gemini API key. The Gemini API is disabled. Firebase Hosting and its browser key remain. The storage buckets are soft-deleted until approximately 2026-12-05 20:23 EST and may accrue storage charges until permanent deletion.
 - **Recovery:** Azure PostgreSQL has 14-day point-in-time recovery configured. A post-cutover restore has not been exercised. Azure Files had seven-day share-level soft delete enabled and no share snapshots as of the cleanup check. The former GCP database rollback is unavailable. The Firebase redirect remains independently deployable. The `main` version of `frontend/firebase.json` matches the live redirect, while `gc-deploy` retains the old Cloud Run rewrite.
-- **Staging cleanup:** on 2026-11-28 EST, its Static Web App, Container App, PostgreSQL server, storage account, registry, Key Vault, Log Analytics workspace and application identity were deleted. The Container Apps environment is `ScheduledForDelete`; its deletion remains in progress. The staging Key Vault and Log Analytics workspace retain their normal soft-delete recovery periods.
-- **Still open:** confirm completion of the Container Apps environment deletion. A dedicated production model deployment and quota in `small-productions`, startup-credits coverage, file-backup policy and restore testing, and further content-filter stress testing remain open. A custom domain has not been configured.
+- **Staging cleanup:** on 2026-11-28 EST, its Static Web App, Container App, PostgreSQL server, storage account, registry, Key Vault, Log Analytics workspace and application identity were deleted. The Container Apps environment was subsequently deleted and no staging-named active resources remained in the resource group. The staging Key Vault and Log Analytics workspace retain their normal soft-delete recovery periods.
+- **Still open:** a dedicated production model deployment and quota in `small-productions`, startup-credits coverage, file-backup policy and restore testing, and further content-filter stress testing remain open. A custom domain has not been configured.
 
 - **Done:** the plan and every decision in it; phase 0 (Azure prerequisites, price and quota checks, all spikes passed on the Sandbox models).
 - Workstreams A and B started from `gc-deploy` at `65ec49d` and were integrated for staging and the production cutover.
@@ -224,7 +224,7 @@ Everything created or found in Azure so far. Nothing is deleted without the proj
 | Budget `vcagent-production-150` | `rg-vc-agent` | Active | Monthly $150 resource-group budget and actual-spend alert at $120. The scope includes resources in this resource group and excludes Sandbox model charges |
 | Python environments used for the spikes | local temporary folders | Temporary | Disposable; the scripts themselves are in `scripts/azure-spikes/` |
 | Staging Container App, Static Web App, app identity and Log Analytics | `rg-vc-agent`, Central US | Deleted | Resources `vcagent-staging`, `vcagent-staging-app` and `vcagent-staging-logs`; the Log Analytics workspace is subject to soft delete |
-| Staging Container Apps environment | `rg-vc-agent`, Central US | Deletion in progress | `vcagent-staging-env` reported `ScheduledForDelete`; verify completion |
+| Staging Container Apps environment | `rg-vc-agent`, Central US | Deleted | `vcagent-staging-env` deletion completed and its resource was no longer found |
 | Staging PostgreSQL, Key Vault, container registry, storage account and file share | `rg-vc-agent`, Central US | Deleted | PostgreSQL and Key Vault `vcagent-chuqtmxh3ekpu`. Registry and storage account `vcagentchuqtmxh3ekpu`. The Key Vault is soft-deleted until 2026-12-06 02:32 UTC |
 | Staging role assignments | `rg-vc-agent` and existing audio resource | Removed | The staging app identity audio role was removed. A subscription-wide role-assignment check found no remaining staging-specific scope or identity assignments |
 | Production Container App, environment, Static Web App, app identity and Log Analytics | `rg-vc-agent`, Central US | In use | `vcagent-production`, `vcagent-production-env`, `vcagent-production-app` and `vcagent-production-logs` |
@@ -297,7 +297,7 @@ Two worktree sessions run in parallel after phase 0 and meet in staging. Each Az
 3. **Workstream B: LLM conversion**, in four commit groups with tests rewritten alongside: (a) `llm.py` core and the audio client; (b) chat on Responses with the column rename; (c) grounded sources, digests, verification and the web-search tool; (d) LangChain agents, PDFs and the legacy removals.
 4. **Phase 3: staging.** Temporary environment from the same Bicep, restored from a copy of production data, schedulers off. Run all three acceptance layers.
 5. **Phase 4: cutover.** The runbook below, after the project owner's separate approval.
-6. **Phase 5: stabilize and retire.** GCP cleanup is recorded below. The approved staging resource cleanup was initiated; the Container Apps environment remains scheduled for deletion.
+6. **Phase 5: stabilize and retire.** GCP cleanup is recorded below. The approved staging resource cleanup completed.
 
 Commit order keeps a safe fallback: the infrastructure commits come first and can ship with Gemini unchanged if staging shows the LLM conversion is not ready.
 
@@ -375,7 +375,7 @@ The spikes ran in phase 0 so that failures were found before the build, not in s
 
 ## Budget, rollback and GCP decommission
 
-**Budget.** The target is $150 per month all-in. The current $150 resource-group budget and $120 actual-spend alert cover `rg-vc-agent` but exclude Sandbox model charges, so they do not monitor the full target. The original phase-0 estimate for one stack was about $60 to $116 per month before model and search use. Staging resources were removed or are being deleted; actual savings depend on usage and remaining retention charges.
+**Budget.** The target is $150 per month all-in. The current $150 resource-group budget and $120 actual-spend alert cover `rg-vc-agent` but exclude Sandbox model charges, so they do not monitor the full target. The original phase-0 estimate for one stack was about $60 to $116 per month before model and search use. Staging resources were removed; actual savings depend on usage and remaining retention charges.
 
 **Startup credits (unconfirmed).** Microsoft's pages, as relayed by another session and not checked against the actual account, say credits cover Foundry models sold and billed directly by Azure (the "Direct from Azure" collection), exclude third-party models and Marketplace purchases, and apply only on the sponsorship subscription. Coverage of web search (Grounding with Bing) is not stated anywhere, so it is unknown. To confirm: whether small-productions is the sponsorship subscription, and whether `gpt-6.1-terra` and `gpt-6-luna` are Direct from Azure.
 
