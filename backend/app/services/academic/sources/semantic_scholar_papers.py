@@ -52,14 +52,13 @@ async def run(
     ss = SemanticScholarService(api_key=settings.SEMANTIC_SCHOLAR_API_KEY)
     try:
         papers = await ss.get_author_papers(ss_id, limit=_DEFAULT_LIMIT)
-    except Exception as e:
+    except Exception:
         logger.exception(
             "semantic_scholar_papers: fetch failed for %s", scholar_id
         )
-        sid = await record_snapshot(
-            scholar_id, SOURCE_ID, detail={"mode": mode, "error": str(e)},
-        )
-        return {"changed": False, "snapshot_id": sid, "error": str(e)}
+        # A failure must not create a freshness snapshot: the heartbeat uses
+        # that marker to decide when this source is due for another refresh.
+        raise
 
     papers_path = dossier_path(scholar_id) / "papers.json"
     prev = read_json(papers_path)

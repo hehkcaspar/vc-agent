@@ -8,20 +8,44 @@ Docs: https://api.semanticscholar.org/api-docs/
 
 import asyncio
 import logging
+import math
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
 logger = logging.getLogger(__name__)
+# Uvicorn's production logger has an INFO handler; the root logger may not.
+request_logger = logging.getLogger("uvicorn.error")
 
 _BASE = "https://api.semanticscholar.org/graph/v1"
 _TIMEOUT = 30.0
 
 
+def _retry_after_seconds(value: str | None) -> float:
+    """Parse Retry-After's seconds or HTTP-date form, ignoring invalid values."""
+    if not value:
+        return 0.0
+    try:
+        seconds = float(value)
+        return max(0.0, seconds) if math.isfinite(seconds) else 0.0
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+
 class SemanticScholarService:
-    # Class-level rate limiter — shared across all instances
-    _last_call: float = 0.0
+    # Shared across every service instance in the single production worker.
+    _next_allowed: float = 0.0
+    _last_started: float | None = None
     _lock: asyncio.Lock | None = None
 
     def __init__(self, api_key: str = ""):
@@ -30,30 +54,52 @@ class SemanticScholarService:
         if api_key:
             self.headers["x-api-key"] = api_key
 
-    async def _rate_limit(self) -> None:
-        """Enforce 1 req/sec rate limit for authenticated API."""
-        if SemanticScholarService._lock is None:
-            SemanticScholarService._lock = asyncio.Lock()
-        async with SemanticScholarService._lock:
-            now = time.monotonic()
-            elapsed = now - SemanticScholarService._last_call
-            if elapsed < self._min_interval:
-                await asyncio.sleep(self._min_interval - elapsed)
-            SemanticScholarService._last_call = time.monotonic()
-
     async def _get_with_retry(
         self, client: httpx.AsyncClient, url: str, params: dict, max_retries: int = 3,
     ) -> httpx.Response:
-        """GET with rate limiting + 429 retry backoff."""
+        """Serialize all requests and share rate-limit cooldowns across callers."""
+        cls = SemanticScholarService
+        if cls._lock is None:
+            cls._lock = asyncio.Lock()
+        path = urlsplit(url).path
+        endpoint = (
+            "author_papers" if path.endswith("/papers") else
+            "author_search" if path.endswith("/author/search") else
+            "paper_search" if path.endswith("/paper/search") else "author_details"
+        )
         for attempt in range(max_retries):
-            await self._rate_limit()
-            r = await client.get(url, params=params)
+            async with cls._lock:
+                delay = cls._next_allowed - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                started = time.monotonic()
+                gap = None if cls._last_started is None else started - cls._last_started
+                cls._last_started = started
+                try:
+                    r = await client.get(url, params=params)
+                finally:
+                    # Waiting after the response prevents network latency from
+                    # bringing two server-side arrivals closer than 1 second.
+                    cls._next_allowed = time.monotonic() + self._min_interval
+                if r.status_code == 429:
+                    cooldown = max(
+                        self._min_interval,
+                        2.0 * (2 ** attempt),
+                        _retry_after_seconds(r.headers.get("Retry-After")),
+                    )
+                    cls._next_allowed = max(cls._next_allowed, time.monotonic() + cooldown)
+                    logger.warning(
+                        "Semantic Scholar response endpoint=%s status=429 start_gap_s=%s cooldown_s=%.2f attempt=%d",
+                        endpoint, "first" if gap is None else f"{gap:.3f}", cooldown, attempt + 1,
+                    )
+                else:
+                    request_logger.info(
+                        "Semantic Scholar response endpoint=%s status=%d start_gap_s=%s",
+                        endpoint, r.status_code, "first" if gap is None else f"{gap:.3f}",
+                    )
             if r.status_code != 429:
                 r.raise_for_status()
                 return r
-            wait = 2.0 * (attempt + 1)
-            logger.warning("SS 429 on %s, retry %d in %.1fs", url, attempt + 1, wait)
-            await asyncio.sleep(wait)
         r.raise_for_status()  # raise the last 429
         return r  # unreachable
 
@@ -182,7 +228,7 @@ class SemanticScholarService:
                         break
                 except Exception as e:
                     logger.error("Semantic Scholar get papers failed: %s", e)
-                    break
+                    raise
 
         return papers[:limit]
 

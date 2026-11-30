@@ -15,7 +15,8 @@ param imageTag string = ''
 param imageDigest string = ''
 param useSandboxApiKey bool = true
 param useSerpApi bool = false
-param useSemanticScholarKey bool = false
+@description('Production uses the Semantic Scholar key in its environment-specific vault.')
+param useSemanticScholarKey bool = stage == 'production'
 @description('Enable schedulers only after the production cutover checks pass.')
 param enableProductionSchedulers bool = false
 
@@ -37,12 +38,12 @@ var backendImage = !empty(imageDigest)
   : format('{0}/backend:{1}', registry.properties.loginServer, imageTag)
 
 var secretBindings = concat([
-  { environment: 'DATABASE_URL', secret: 'portfolio-db-url' }
-  { environment: 'ACADEMIC_DATABASE_URL', secret: 'academic-db-url' }
-  { environment: 'APP_PASSWORD', secret: 'app-password' }
-], useSandboxApiKey ? [{ environment: 'AZURE_OPENAI_API_KEY', secret: 'azure-openai-api-key' }] : [],
-useSerpApi ? [{ environment: 'SERPAPI_KEY', secret: 'serpapi-key' }] : [],
-useSemanticScholarKey ? [{ environment: 'SEMANTIC_SCHOLAR_API_KEY', secret: 'semantic-scholar-api-key' }] : [])
+  { environment: 'DATABASE_URL', secret: 'portfolio-db-url', vaultSecret: 'portfolio-db-url' }
+  { environment: 'ACADEMIC_DATABASE_URL', secret: 'academic-db-url', vaultSecret: 'academic-db-url' }
+  { environment: 'APP_PASSWORD', secret: 'app-password', vaultSecret: 'app-password' }
+], useSandboxApiKey ? [{ environment: 'AZURE_OPENAI_API_KEY', secret: 'azure-openai-api-key', vaultSecret: 'azure-openai-api-key' }] : [],
+useSerpApi ? [{ environment: 'SERPAPI_KEY', secret: 'serpapi-key', vaultSecret: 'serpapi-key' }] : [],
+useSemanticScholarKey ? [{ environment: 'SEMANTIC_SCHOLAR_API_KEY', secret: 'semantic-scholar', vaultSecret: 'semantic-scholar-key' }] : [])
 
 var secretVariables = [for binding in secretBindings: {
   name: binding.environment
@@ -51,7 +52,7 @@ var secretVariables = [for binding in secretBindings: {
 
 var vaultReferences = [for binding in secretBindings: {
   name: binding.secret
-  keyVaultUrl: uri(vaultUri, format('secrets/{0}', binding.secret))
+  keyVaultUrl: uri(vaultUri, format('secrets/{0}', binding.vaultSecret))
   identity: identity.id
 }]
 
